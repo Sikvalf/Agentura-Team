@@ -1,2 +1,153 @@
-# Agentura-Team
-Group project for the AI Agents course at MIPT’s Department of Banking Information Technologies (SberTech).
+# Агентура · MIPT Travel Agent
+
+Учебный travel-агент команды «Агентура»: подбирает перелёт, отель и пакетный тур по профилям групп МФТИ, отвечает на вопросы по правилам, пересобирает решение после изменений и эскалирует рискованные сценарии.
+
+Проект адаптирован из хакатонного backend. Сохранены FastAPI, LangGraph checkpoints, SQLite-сессии, idempotency, SSE, React/nginx и Docker. Крым, поезда, mock-provider, бронирование и оплата удалены из предметного контура.
+
+## Быстрый запуск
+
+Нужны Docker и Docker Compose ≥2.24. LLM, OpenRouter и другие секреты для baseline не нужны.
+
+```sh
+git clone https://github.com/Sikvalf/Agentura-Team.git
+cd Agentura-Team
+git checkout feature/mipt-core
+docker compose up --build
+```
+
+- Интерфейс: http://localhost:8080
+- OpenAPI: http://localhost:8080/docs
+- Healthcheck: http://localhost:8080/health
+
+Compose запускает два сервиса: `app` (React/nginx) и `agent` (FastAPI). При сборке CSV автоматически импортируются в SQLite. Состояние сессий и checkpoints хранятся в volume `agent_data`; `docker compose down` его не удаляет.
+
+```sh
+docker compose logs agent
+docker compose down
+```
+
+## Что реализовано
+
+- Воспроизводимый импорт CSV → SQLite с PK, FK, CHECK и индексами.
+- Read-only репозиторий: только параметризованные запросы; LLM не получает SQL или filesystem/shell tools.
+- Детерминированный parser → typed constraints → planner → typed result.
+- Жёсткие ограничения фильтруют варианты; мягкие предпочтения влияют на ранжирование.
+- Стоимость считает Python-код, а не LLM. Неизвестная детская доплата не заменяется нулём.
+- Пакетный тур сравнивается с раздельной сборкой по правилу 10% и проверяется по бюджету.
+- Пять исходов: `recommendation`, `info`, `clarification`, `rejection`, `escalation`.
+- Простой RAG по нумерованным Markdown-правилам с указанием документа и раздела.
+- LangGraph `understand → decide → execute`, SQLite checkpoints и сохранение истории.
+- React UI: выбор группы, сообщения, результат, цена, ID, ограничения и источники.
+
+Baseline parser ориентирован на формулировки учебного набора МФТИ. Это не универсальный NLP-парсер; контракт `Understanding` позволяет позже заменить его LLM-extractor без изменения planner.
+
+## Данные МФТИ
+
+В `data/mipt` находятся исходные материалы кейса:
+
+- 20 QA-кейсов;
+- 6 групп и 10 путешественников;
+- 12 перелётов, 12 отелей и 3 тура;
+- 4 документа правил;
+- reference-файлы рекомендаций.
+
+Рабочая `travelers.sqlite` не коммитится. Создать её локально:
+
+```sh
+python3 scripts/import_mipt_data.py
+```
+
+Повторный импорт атомарно заменяет БД и не дублирует записи. Для произвольных путей:
+
+```sh
+python3 scripts/import_mipt_data.py --data-dir data/mipt/travelers --output /tmp/mipt.sqlite
+```
+
+## Пример API
+
+Одна сессия соответствует одному диалогу. `HttpOnly` cookie связывает сессии с браузером. Для каждого изменяющего запроса нужен уникальный `Idempotency-Key`; повтор того же действия выполняется с прежним ключом.
+
+```sh
+# 1. Создать сессию для группы G-0001
+curl -c /tmp/agentura.cookies -b /tmp/agentura.cookies \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: create-001' \
+  -d '{"group_id":"G-0001"}' http://localhost:8080/api/v1/sessions
+
+# 2. Подставить полученный session.id
+curl -c /tmp/agentura.cookies -b /tmp/agentura.cookies \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: message-001' \
+  -d '{"text":"Подбери поездку в Стамбул на 5 ночей для семьи с ребёнком, бюджет до 180000 рублей, без ночного прилёта."}' \
+  http://localhost:8080/api/v1/sessions/SESSION_ID/messages
+
+# 3. Читать до завершения active_run
+curl -c /tmp/agentura.cookies -b /tmp/agentura.cookies \
+  http://localhost:8080/api/v1/sessions/SESSION_ID
+```
+
+Для Q-001 результат содержит `FL-102`, `HT-045`, стоимость `130500 ₽` и разложение `74200 + 56300`.
+
+Группу можно сменить через `PATCH /api/v1/sessions/{id}/group` с `{"group_id":"G-0002"}`. Поток событий доступен через `GET /api/v1/sessions/{id}/events`. Подробный контракт: [docs/api-contract.md](docs/api-contract.md).
+
+## QA-оценка
+
+```sh
+python3 scripts/import_mipt_data.py
+PYTHONPATH=src python3 scripts/run_mipt_qa.py --output /tmp/mipt-qa-report.json
+```
+
+Runner возвращает ненулевой exit code при любом неразрешённом расхождении. Текущий результат:
+
+- исходы: **19/20**, raw accuracy **95%**;
+- после исключения задокументированного Q-003: **19/19**;
+- наборы expected ID: **8/9**, после исключения Q-003: **8/8**.
+
+### Известные проблемы исходных данных
+
+- **Q-003:** после уменьшения бюджета остаётся 120000 ₽. Expected `FL-412 + HT-301` стоит 128005 ₽, `TR-114` — 128000 ₽. Оба превышают бюджет, поэтому агент возвращает `clarification`, а не подгоняет ответ под reference.
+- **Q-008:** детских тарифов и правил доплаты нет. Показывается только известная стоимость и `CHILD_PRICE_NOT_AVAILABLE`.
+- В reference стоимости отелей есть расхождения с `price_per_night × nights`: DXB 84180 вместо 84200, BKK 67680 вместо 67700, AYT 58205 вместо 58200. Planner использует исходные CSV.
+- В выданном архиве отсутствуют упомянутые в описании `05_agent_behavior.md`, `trip_plans_gold.jsonl`, `change_requests_gold.jsonl` и `categories.md`.
+
+## Локальная разработка
+
+Нужны Python 3.12 и [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv sync --locked
+python3 scripts/import_mipt_data.py
+uv run uvicorn agent.main:app --host 127.0.0.1 --port 8080
+```
+
+Frontend отдельно:
+
+```sh
+cd src/frontend
+npm ci
+npm run dev
+```
+
+Проверки:
+
+```sh
+uv run ruff check src/agent tests/agent scripts
+uv run ruff format --check src/agent tests/agent scripts
+uv run pytest tests/agent
+cd src/frontend && npm test && npm run build
+cd ../.. && docker compose --env-file .env.example config --quiet
+```
+
+## Конфигурация
+
+| Переменная | Назначение / значение в Compose |
+|---|---|
+| `AGENT_DB_PATH` | `/data/agent.sqlite3` — сессии, сообщения, idempotency |
+| `AGENT_CHECKPOINT_PATH` | `/data/checkpoints.sqlite3` — LangGraph checkpoints |
+| `MIPT_DATABASE_PATH` | `/app/data/mipt/travelers.sqlite` — read-only данные кейса |
+| `MIPT_DOCUMENTS_DIR` | `/app/data/mipt/documents` — правила для RAG |
+| `COOKIE_SECURE` | `false` для localhost HTTP, `true` при HTTPS |
+| `MAX_ACTIVE_RUNS` | 8 одновременных выполнений |
+| `RUN_TIMEOUT_SECONDS` | 180 секунд |
+| `SSE_RETENTION` | 2000 событий на сессию |
+| `LANGFUSE_*` | необязательная трассировка; пустые ключи отключают её |
+
+Архитектура и границы модулей: [docs/agent-architecture.md](docs/agent-architecture.md). Требования и допущения: [docs/case.md](docs/case.md), [docs/rules.md](docs/rules.md). Реальный `.env`, SQLite-файлы, secrets и результаты сборок не коммитятся.

@@ -1,0 +1,52 @@
+x-common: &common
+  platform: linux/amd64
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  app:
+    <<: *common
+    build:
+      context: .
+      dockerfile: deploy/nginx.Dockerfile
+    ports:
+      - "8080:8080"
+    depends_on:
+      agent:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  agent:
+    <<: *common
+    build:
+      context: .
+      dockerfile: src/agent/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AGENT_DB_PATH: /data/agent.sqlite3
+      AGENT_CHECKPOINT_PATH: /data/checkpoints.sqlite3
+      MIPT_DATABASE_PATH: /app/data/mipt/travelers.sqlite
+      MIPT_DOCUMENTS_DIR: /app/data/mipt/documents
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+    expose:
+      - "8080"
+    volumes:
+      - agent_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  agent_data:

@@ -1,0 +1,89 @@
+# Секреты и локальная конфигурация; безопасные примеры остаются в Git.
+.env
+.env.*
+!.env.example
+!.env.*.example
+secrets/
+
+# Python: окружения, байткод и сборка пакетов.
+.venv/
+venv/
+env/
+ENV/
+.direnv/
+__pycache__/
+*.py[cod]
+.eggs/
+*.egg-info/
+*.egg
+build/
+dist/
+
+# Кэши инструментов и результаты проверок.
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.tox/
+.nox/
+.hypothesis/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+coverage/
+.nyc_output/
+playwright-report/
+test-results/
+
+# SPA: зависимости и генерируемые файлы (lock-файлы сохраняем).
+node_modules/
+.npm/
+.pnpm-store/
+.vite/
+*.tsbuildinfo
+
+# SQLite: рабочие БД и служебные файлы.
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+# Подготовленные SQLite-фикстуры можно хранить в каталогах fixtures/.
+!**/fixtures/**/*.db
+!**/fixtures/**/*.sqlite
+!**/fixtures/**/*.sqlite3
+
+# Локальное состояние LangGraph и Docker volumes.
+.langgraph_api/
+/volumes/
+
+# Логи и временные файлы.
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.swp
+*.swo
+*~
+
+# Загруженные веса моделей.
+*.gguf
+*.safetensors
+
+# Файлы ОС и локальные настройки IDE.
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/

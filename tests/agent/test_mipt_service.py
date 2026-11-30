@@ -1,0 +1,53 @@
+import json
+from pathlib import Path
+
+import pytest
+
+from agent.application.mipt_service import MiptTravelService
+from scripts.import_mipt_data import import_mipt_data
+from scripts.run_mipt_qa import evaluate_cases
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DATA_ROOT = PROJECT_ROOT / "data" / "mipt"
+QA = [
+    json.loads(line)
+    for line in (DATA_ROOT / "qa" / "qa.jsonl").read_text(encoding="utf-8").splitlines()
+]
+
+
+@pytest.fixture
+def service(tmp_path):
+    database = import_mipt_data(DATA_ROOT / "travelers", tmp_path / "mipt.sqlite")
+    return MiptTravelService(database, DATA_ROOT / "documents")
+
+
+def test_missing_group_and_unknown_group_are_clarifications(service):
+    missing = service.handle("Хочу в отпуск в июле, подберите хороший вариант.")
+    assert missing.outcome_type == "clarification"
+    assert missing.issues == ["MISSING_TRIP_CONTEXT"]
+
+    unknown = service.handle("Подбери поездку", "G-UNKNOWN")
+    assert unknown.outcome_type == "clarification"
+    assert unknown.issues == ["UNKNOWN_GROUP"]
+
+
+def test_all_twenty_cases_have_only_the_documented_q003_mismatch(service):
+    report = evaluate_cases(service, QA)
+    assert report["total_cases"] == 20
+    assert report["outcomes"]["matched"] == 19
+    assert report["outcomes"]["excluding_known_data_issues"] == {
+        "total": 19,
+        "matched": 19,
+        "accuracy": 1.0,
+    }
+    assert report["entities"]["excluding_known_data_issues"]["accuracy"] == 1.0
+    unresolved = [
+        row
+        for row in report["cases"]
+        if not row["known_data_issue"] and not (row["outcome_match"] and row["entity_match"])
+    ]
+    assert unresolved == []
+    q003 = next(row for row in report["cases"] if row["case_id"] == "Q-003")
+    assert q003["actual_outcome_type"] == "clarification"
+    assert "128005" in q003["data_issue"]
+    assert "120000" in q003["data_issue"]
