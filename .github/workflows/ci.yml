@@ -1,0 +1,53 @@
+name: application checks
+on:
+  push:
+  pull_request:
+
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.1"
+          python-version: "3.12.15"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: python3 scripts/import_mipt_data.py
+      - run: uv run ruff check src/agent tests/agent scripts
+      - run: uv run ruff format --check src/agent tests/agent scripts
+      - run: uv run python -m pytest tests/agent
+      - name: Evaluate all MIPT QA cases
+        run: PYTHONPATH=src uv run python scripts/run_mipt_qa.py --strict-reference --output /tmp/mipt-qa-report.json
+      - name: Validate Compose configuration
+        run: docker compose --env-file .env.example config --quiet
+      - name: Build application images
+        run: docker compose --env-file .env.example build app agent
+      - name: Evaluate baseline over HTTP
+        env:
+          MIPT_UNDERSTANDING_MODE: baseline
+        run: |
+          docker compose --env-file .env.example up -d --wait --wait-timeout 60
+          uv run python scripts/run_mipt_qa.py --strict-reference --base-url http://127.0.0.1:8080 --skip-llm-dialogues --output /tmp/mipt-http-report.json
+      - name: Stop application
+        if: always()
+        run: docker compose --env-file .env.example down
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.21.1"
+          cache: npm
+          cache-dependency-path: src/frontend/package-lock.json
+      - working-directory: src/frontend
+        run: npm ci --no-audit --no-fund
+      - working-directory: src/frontend
+        run: npm test
+      - working-directory: src/frontend
+        run: npm run format:check
+      - working-directory: src/frontend
+        run: npm run build

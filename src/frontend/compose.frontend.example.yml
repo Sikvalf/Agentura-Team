@@ -1,0 +1,9 @@
+# Необязательный standalone UI; основной запуск находится в корневом docker-compose.yml.
+services:
+  ui:
+    build:
+      context: ./src/frontend
+    environment:
+      API_UPSTREAM: ${API_UPSTREAM:?Set actual backend URL including port, without trailing slash}
+    ports:
+      - "8080:8080"
