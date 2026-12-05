@@ -12,10 +12,11 @@ dependencies = [
   "langgraph>=1.0,<2",
   "langgraph-checkpoint-sqlite>=3,<4",
   "langfuse>=4,<6",
+  "httpx>=0.28,<1",
 ]
 
 [dependency-groups]
-dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.14,<1", "httpx>=0.28,<1"]
+dev = ["pytest>=8,<10", "pytest-asyncio>=1,<2", "ruff>=0.14,<1"]
 
 [build-system]
 requires = ["hatchling>=1.27,<2"]

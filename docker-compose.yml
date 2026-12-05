@@ -35,6 +35,7 @@ services:
       AGENT_CHECKPOINT_PATH: /data/checkpoints.sqlite3
       MIPT_DATABASE_PATH: /app/data/mipt/travelers.sqlite
       MIPT_DOCUMENTS_DIR: /app/data/mipt/documents
+      MIPT_UNDERSTANDING_MODE: ${MIPT_UNDERSTANDING_MODE:-auto}
       LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}

@@ -6,7 +6,7 @@
 
 ## Быстрый запуск
 
-Нужны Docker и Docker Compose ≥2.24. LLM, OpenRouter и другие секреты для baseline не нужны.
+Нужны Docker и Docker Compose ≥2.24. Без ключа приложение использует локальный разбор запросов.
 
 ```sh
 git clone https://github.com/Sikvalf/Agentura-Team.git
@@ -39,7 +39,17 @@ docker compose down
 - LangGraph `understand → decide → execute`, SQLite checkpoints и сохранение истории.
 - React UI: выбор группы, сообщения, результат, цена, ID, ограничения и источники.
 
-Baseline parser ориентирован на формулировки учебного набора МФТИ. Это не универсальный NLP-парсер; контракт `Understanding` позволяет позже заменить его LLM-extractor без изменения planner.
+### GigaChat
+
+Задайте `GIGACHAT_CREDENTIALS` и `GIGACHAT_SCOPE` в корневом `.env`. При наличии ключа
+FastAPI использует GigaChat для извлечения условий из текущего сообщения. Отбор предложений и
+расчёт стоимости выполняет Python. Действующие условия поездки хранятся в сессии.
+
+Для запуска без сетевых запросов к модели задайте `MIPT_UNDERSTANDING_MODE=baseline`.
+По умолчанию используется `GigaChat-3-Lightning`. При необходимости укажите `GIGACHAT_MODEL`.
+Docker-образ содержит публичный сертификат Минцифры из
+[официальной инструкции GigaChat](https://developers.sber.ru/docs/ru/gigachat/certificates).
+Путь к другому CA-файлу можно задать через `GIGACHAT_CA_BUNDLE_FILE`.
 
 ## Данные МФТИ
 
@@ -92,18 +102,27 @@ curl -c /tmp/agentura.cookies -b /tmp/agentura.cookies \
 
 ```sh
 python3 scripts/import_mipt_data.py
-PYTHONPATH=src python3 scripts/run_mipt_qa.py --output /tmp/mipt-qa-report.json
+PYTHONPATH=src uv run python scripts/run_mipt_qa.py --strict-reference --output /tmp/mipt-qa-report.json
 ```
 
-Runner возвращает ненулевой exit code при любом неразрешённом расхождении. Текущий результат:
+Чтобы проверить API вместе с LangGraph и состоянием сессий, запустите приложение и выполните:
 
-- исходы: **19/20**, raw accuracy **95%**;
-- после исключения задокументированного Q-003: **19/19**;
-- наборы expected ID: **8/9**, после исключения Q-003: **8/8**.
+```sh
+uv run python scripts/run_mipt_qa.py --strict-reference --base-url http://127.0.0.1:8080 --output /tmp/mipt-http-report.json
+```
+
+Для проверки только локального разбора в HTTP-прогоне добавьте `--skip-llm-dialogues`.
+Дополнительные диалоги команды хранятся в `tests/agent/fixtures/mipt_dialogues.jsonl`.
+Runner возвращает ненулевой exit code при любом неразрешённом расхождении.
+Флаг `--strict-reference` возвращает ненулевой код даже при документированном
+расхождении с выданным эталоном. Результат исходного набора:
+
+- тип ответа совпадает в **20 из 20** кейсов.
+- ожидаемые наборы ID совпадают в **9 из 9** кейсов.
 
 ### Известные проблемы исходных данных
 
-- **Q-003:** после уменьшения бюджета остаётся 120000 ₽. Expected `FL-412 + HT-301` стоит 128005 ₽, `TR-114` — 128000 ₽. Оба превышают бюджет, поэтому агент возвращает `clarification`, а не подгоняет ответ под reference.
+- **Q-003:** после уменьшения бюджета остаётся 120000 ₽. Expected `FL-412 + HT-301` стоит 128005 ₽, `TR-114` — 128000 ₽. Агент показывает **условную рекомендацию** `FL-412 + HT-301` с `budget_condition`. Текущий бюджет остаётся 120000 ₽, пока пользователь явно не повысит его на 8005 ₽.
 - **Q-008:** детских тарифов и правил доплаты нет. Показывается только известная стоимость и `CHILD_PRICE_NOT_AVAILABLE`.
 - В reference стоимости отелей есть расхождения с `price_per_night × nights`: DXB 84180 вместо 84200, BKK 67680 вместо 67700, AYT 58205 вместо 58200. Planner использует исходные CSV.
 - В выданном архиве отсутствуют упомянутые в описании `05_agent_behavior.md`, `trip_plans_gold.jsonl`, `change_requests_gold.jsonl` и `categories.md`.
@@ -131,7 +150,7 @@ npm run dev
 ```sh
 uv run ruff check src/agent tests/agent scripts
 uv run ruff format --check src/agent tests/agent scripts
-uv run pytest tests/agent
+uv run python -m pytest tests/agent
 cd src/frontend && npm test && npm run build
 cd ../.. && docker compose --env-file .env.example config --quiet
 ```

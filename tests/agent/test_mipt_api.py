@@ -11,6 +11,7 @@ from agent.application.mipt_service import MiptTravelService
 from agent.config import Settings
 from agent.main import create_app
 from scripts.import_mipt_data import import_mipt_data
+from scripts.run_mipt_qa import DEFAULT_DIALOGUES, load_cases
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_ROOT = PROJECT_ROOT / "data" / "mipt"
@@ -27,6 +28,7 @@ QA = {
 def client(tmp_path):
     database = import_mipt_data(DATA_ROOT / "travelers", tmp_path / "mipt.sqlite")
     settings = Settings(
+        mipt_understanding_mode="baseline",
         agent_db_path=str(tmp_path / "agent.sqlite3"),
         agent_checkpoint_path=str(tmp_path / "checkpoints.sqlite3"),
         mipt_database_path=str(database),
@@ -160,3 +162,62 @@ def test_risky_confirmation_stays_escalation_and_old_routes_are_gone(client):
     assert state["result"]["recommended_flight_id"] is None
     assert post(client, f"/api/v1/sessions/{session_id}/orders", {}).status_code == 404
     assert post(client, f"/api/v1/sessions/{session_id}/searches", {}).status_code == 404
+
+
+DIALOGUES = load_cases(DEFAULT_DIALOGUES)
+
+
+@pytest.mark.parametrize(
+    "dialogue",
+    [case for case in DIALOGUES if not case.get("requires_llm")],
+    ids=lambda case: case["case_id"],
+)
+def test_plans_preserve_dialogue_constraints(client, dialogue):
+    session_id = create_session(client, dialogue["group_id"])["session"]["id"]
+    for turn in dialogue["turns"]:
+        send(client, session_id, turn["text"])
+        result = wait_run(client, session_id)["result"]
+        assert {key: result.get(key) for key in turn["expect"]} == turn["expect"]
+
+
+def test_changing_group_clears_old_request_constraints(client):
+    session_id = create_session(client, "G-0001")["session"]["id"]
+    send(client, session_id, "Нужен только прямой рейс.", group_id="G-0001")
+    assert wait_run(client, session_id)["result"]["outcome_type"] == "clarification"
+
+    response = client.patch(
+        f"/api/v1/sessions/{session_id}/group",
+        json={"group_id": "G-0004"},
+        headers={"Idempotency-Key": uuid.uuid4().hex},
+    )
+    assert response.status_code == 200
+    send(client, session_id, "Теперь бюджет до 130000 рублей.")
+    state = wait_run(client, session_id)
+    assert state["result"]["outcome_type"] == "recommendation"
+    assert state["result"]["recommended_flight_id"] == "FL-412"
+
+
+def test_q003_returns_a_conditional_plan_and_keeps_the_limit_until_increased(client):
+    session_id = create_session(client, QA["Q-003"]["group_id"])["session"]["id"]
+    send(client, session_id, QA["Q-003"]["user_request"])
+    over_budget = wait_run(client, session_id)["result"]
+    assert over_budget["outcome_type"] == "recommendation"
+    assert over_budget["budget_rub"] == 120000
+    assert over_budget["recommended_flight_id"] == QA["Q-003"]["expected_entities"]["flight_id"]
+    assert over_budget["recommended_hotel_id"] == QA["Q-003"]["expected_entities"]["hotel_id"]
+    assert over_budget["budget_condition"] == {"minimum_budget_rub": 128005, "increase_rub": 8005}
+    assert "8005 ₽" in over_budget["decision_rationale"]
+
+    send(client, session_id, "Подтверди этот вариант.")
+    without_new_limit = wait_run(client, session_id)["result"]
+    assert without_new_limit["budget_rub"] == 120000
+    assert without_new_limit["outcome_type"] == "clarification"
+
+    send(client, session_id, "Теперь бюджет до 128005 рублей.")
+    result = wait_run(client, session_id)["result"]
+    assert result["outcome_type"] == "recommendation"
+    assert result["estimated_total_price_rub"] == 128005
+    assert result["budget_rub"] == 128005
+    assert result["budget_condition"] is None
+    assert result["recommended_flight_id"] == QA["Q-003"]["expected_entities"]["flight_id"]
+    assert result["recommended_hotel_id"] == QA["Q-003"]["expected_entities"]["hotel_id"]

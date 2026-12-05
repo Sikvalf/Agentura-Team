@@ -4,7 +4,7 @@
 
 ```text
 React → nginx → FastAPI → MiptRuntime → LangGraph
-                                      ├─ understand: parse_user_request
+                                      ├─ understand: локальный parser или GigaChat
                                       ├─ decide: MiptDecision
                                       └─ execute: MiptTravelService
                                              ├─ TravelRulesRAG
@@ -50,7 +50,11 @@ React → nginx → FastAPI → MiptRuntime → LangGraph
 
 ## Расширение LLM
 
-Baseline намеренно работает без LLM. Если понадобится свободный язык, extractor может заменить parser и вернуть `Understanding`. Он не должен выбирать ID, считать цену или получать произвольный SQL. Planner и QA-runner остаются неизменной проверяемой границей.
+Узел `understand` использует GigaChat при наличии ключа либо локальный parser
+в режиме `baseline`. Оба варианта возвращают `Understanding` с явно переданными
+изменениями. Сервис объединяет их с состоянием поездки, а runtime сохраняет итоговые
+условия вместе с результатом под текущим run. При смене группы ранее введённые условия сбрасываются.
+Выбор ID и расчёт стоимости выполняет planner.
 
 ## Развёртывание
 

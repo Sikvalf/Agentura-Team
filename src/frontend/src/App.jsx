@@ -42,11 +42,17 @@ export function ResultCard({ result }) {
       </section>
     );
   }
-  const [label, tone] = OUTCOMES[result.outcome_type] || [result.outcome_type, 'info'];
+  const [label, tone] = result.budget_condition
+    ? ['Условная рекомендация', 'warning']
+    : OUTCOMES[result.outcome_type] || [result.outcome_type, 'info'];
   const ids = [
-    ['Перелёт', result.recommended_flight_id],
-    ['Отель', result.recommended_hotel_id],
+    [
+      result.recommended_tour_id ? 'Перелёт для сравнения' : 'Перелёт',
+      result.recommended_flight_id,
+    ],
+    [result.recommended_tour_id ? 'Отель для сравнения' : 'Отель', result.recommended_hotel_id],
     ['Тур', result.recommended_tour_id],
+    ['Отель в туре', result.tour_hotel_id],
   ].filter(([, value]) => value);
   return (
     <section className="result-card">
@@ -58,9 +64,20 @@ export function ResultCard({ result }) {
         <span className={`status ${tone}`}>{label}</span>
       </div>
       <p className="rationale">{result.decision_rationale || result.answer}</p>
+      {result.start_date && result.end_date && (
+        <p className="rationale">
+          {result.start_date} — {result.end_date}
+        </p>
+      )}
       {result.estimated_total_price_rub != null && (
         <div className="price-block">
-          <span>Оценка стоимости</span>
+          <span>
+            {result.budget_condition
+              ? 'Цена при повышении бюджета'
+              : result.price_is_partial
+                ? 'Известная часть стоимости'
+                : 'Оценка стоимости'}
+          </span>
           <strong>{money(result.estimated_total_price_rub)}</strong>
         </div>
       )}
@@ -137,14 +154,17 @@ export default function App() {
     if (selectFirst && data.sessions[0]) {
       const state = await request(`/api/v1/sessions/${data.sessions[0].id}`);
       setCurrent(state);
-      setGroupId(state.group_id || 'G-0001');
+      setGroupId(state.group_id || '');
     }
   }
 
   React.useEffect(() => {
-    Promise.all([request('/api/v1/meta'), loadSessions(true)]).catch((error) =>
-      setError(error.message),
-    );
+    request('/api/v1/meta')
+      .then((data) => {
+        setMeta(data);
+        return loadSessions(true);
+      })
+      .catch((error) => setError(error.message));
   }, []);
 
   async function waitForRun(sessionId) {
@@ -186,16 +206,17 @@ export default function App() {
 
   async function changeGroup(value) {
     setGroupId(value);
-    if (!current || current.group_id === value) return;
+    if (!current || (current.group_id || '') === value) return;
     setBusy(true);
     try {
       const state = await request(`/api/v1/sessions/${current.session.id}/group`, {
         method: 'PATCH',
-        body: JSON.stringify({ group_id: value }),
+        body: JSON.stringify({ group_id: value || null }),
       });
       setCurrent(state);
       await loadSessions();
     } catch (error) {
+      setGroupId(current.group_id || '');
       setError(error.message);
     } finally {
       setBusy(false);
@@ -206,7 +227,7 @@ export default function App() {
     setError('');
     const state = await request(`/api/v1/sessions/${id}`);
     setCurrent(state);
-    setGroupId(state.group_id || 'G-0001');
+    setGroupId(state.group_id || '');
   }
 
   const groups = meta?.group_details || [];
@@ -224,6 +245,7 @@ export default function App() {
         </div>
         <button
           className="new-trip"
+          disabled={busy}
           onClick={() => {
             setCurrent(null);
             setInput('');
@@ -238,6 +260,7 @@ export default function App() {
             <button
               key={item.id}
               className={current?.session.id === item.id ? 'active' : ''}
+              disabled={busy}
               onClick={() => chooseSession(item.id)}
             >
               <span>{item.title}</span>
@@ -247,7 +270,8 @@ export default function App() {
           {!sessions.length && <p className="muted">Пока нет сохранённых запросов</p>}
         </nav>
         <div className="side-foot">
-          <span className="pulse" /> FastAPI · LangGraph · SQLite
+          <span className="pulse" />{' '}
+          {meta?.llm_configured ? 'Разбор запроса · GigaChat' : 'Разбор запроса · локальный'}
         </div>
       </aside>
 

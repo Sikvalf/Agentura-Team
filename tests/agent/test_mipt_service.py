@@ -31,10 +31,11 @@ def test_missing_group_and_unknown_group_are_clarifications(service):
     assert unknown.issues == ["UNKNOWN_GROUP"]
 
 
-def test_all_twenty_cases_have_only_the_documented_q003_mismatch(service):
+def test_all_twenty_cases_match_the_unchanged_teaching_reference(service):
     report = evaluate_cases(service, QA)
     assert report["total_cases"] == 20
-    assert report["outcomes"]["matched"] == 19
+    assert report["outcomes"]["matched"] == 20
+    assert report["entities"]["matched"] == report["entities"]["total"] == 9
     assert report["outcomes"]["excluding_known_data_issues"] == {
         "total": 19,
         "matched": 19,
@@ -42,12 +43,12 @@ def test_all_twenty_cases_have_only_the_documented_q003_mismatch(service):
     }
     assert report["entities"]["excluding_known_data_issues"]["accuracy"] == 1.0
     unresolved = [
-        row
-        for row in report["cases"]
-        if not row["known_data_issue"] and not (row["outcome_match"] and row["entity_match"])
+        row for row in report["cases"] if not (row["outcome_match"] and row["entity_match"])
     ]
     assert unresolved == []
     q003 = next(row for row in report["cases"] if row["case_id"] == "Q-003")
-    assert q003["actual_outcome_type"] == "clarification"
+    assert q003["actual_outcome_type"] == "recommendation"
+    assert q003["known_issue_safe"]
+    assert q003["actual_entities"] == {"flight_id": "FL-412", "hotel_id": "HT-301", "tour_id": None}
     assert "128005" in q003["data_issue"]
     assert "120000" in q003["data_issue"]

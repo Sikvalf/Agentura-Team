@@ -18,6 +18,7 @@ class TripConstraints(MiptModel):
     destination: str | None = None
     start_date: date | None = None
     end_date: date | None = None
+    nights: int | None = Field(default=None, ge=1)
     budget_rub: int | None = Field(default=None, ge=0)
     direct_only: bool = False
     min_stars: int | None = Field(default=None, ge=1, le=5)
@@ -33,6 +34,11 @@ class TripConstraints(MiptModel):
     confirmation_requested: bool = False
 
 
+class BudgetCondition(MiptModel):
+    minimum_budget_rub: int = Field(gt=0)
+    increase_rub: int = Field(gt=0)
+
+
 class TripResult(MiptModel):
     outcome_type: OutcomeType
     group_id: str | None = None
@@ -40,7 +46,13 @@ class TripResult(MiptModel):
     recommended_flight_id: str | None = None
     recommended_hotel_id: str | None = None
     recommended_tour_id: str | None = None
+    tour_hotel_id: str | None = None
     estimated_total_price_rub: int | None = None
+    price_is_partial: bool = False
+    start_date: date | None = None
+    end_date: date | None = None
+    budget_rub: int | None = None
+    budget_condition: BudgetCondition | None = None
     decision_rationale: str
     issues: list[str] = Field(default_factory=list)
     applied_rules: list[str] = Field(default_factory=list)
@@ -62,12 +74,16 @@ class InfoResult(MiptModel):
     sources: list[RuleMatch] = Field(default_factory=list)
 
 
-class Understanding(MiptModel):
-    group_id: str | None = None
+class RequestExtraction(MiptModel):
     intent: Literal["info", "planning", "replanning", "confirmation", "clarification"]
     constraints: TripConstraints = Field(default_factory=TripConstraints)
     budget_delta_rub: int | None = None
     questions: list[str] = Field(default_factory=list)
+
+
+class Understanding(RequestExtraction):
+    group_id: str | None = None
+    provider_unavailable: bool = False
 
 
 class MiptDecision(MiptModel):

@@ -12,7 +12,7 @@ class CreateSessionInput(Input):
 
 
 class GroupInput(Input):
-    group_id: str = Field(min_length=1, max_length=32)
+    group_id: str | None = Field(min_length=1, max_length=32)
 
 
 class MessageInput(Input):

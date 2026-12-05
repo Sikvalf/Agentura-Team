@@ -81,6 +81,7 @@
   "recommended_hotel_id": "HT-045",
   "recommended_tour_id": null,
   "estimated_total_price_rub": 130500,
+  "budget_condition": null,
   "decision_rationale": "…",
   "issues": [],
   "applied_rules": ["BUDGET_TOTAL"],
@@ -89,6 +90,11 @@
   "requires_manual_review": false
 }
 ```
+
+Если после снижения бюджета прежний лимит покрывал вариант, ответ может содержать
+`outcome_type: recommendation` с `budget_condition`. Для Q-003 это
+`{"minimum_budget_rub":128005,"increase_rub":8005}`. Поле `budget_rub` содержит действующий
+лимит 120000 ₽. Повышение требует явного сообщения пользователя с новым бюджетом.
 
 При `clarification`/`rejection` рекомендованные ID и цена могут быть `null`. При `escalation` предварительные ID возможны, но `requires_manual_review=true`; это не подтверждение поездки. Неизвестная цена не равна нулю.
 

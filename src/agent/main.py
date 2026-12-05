@@ -21,6 +21,7 @@ from agent.application.mipt_service import MiptTravelService
 from agent.config import Settings
 from agent.domain import DomainError
 from agent.domain.mipt_models import TripConstraints
+from agent.integrations.gigachat import GigaChatExtractor
 from agent.integrations.mipt_sqlite import GroupNotFoundError, MiptDataError
 from agent.orchestration.mipt_graph import MiptAgentEngine
 from agent.persistence.store import Store, identifier
@@ -31,10 +32,25 @@ logging.basicConfig(level=logging.INFO)
 def create_app(settings=None, service=None, engine=None):
     settings = settings or Settings()
     service = service or MiptTravelService(settings.mipt_database_path, settings.mipt_documents_dir)
-    engine = engine or MiptAgentEngine(
-        settings.agent_checkpoint_path,
-        timeout_seconds=settings.run_timeout_seconds,
-    )
+    if engine is None:
+        extractor = None
+        credentials = settings.gigachat_credentials
+        if (
+            settings.mipt_understanding_mode == "auto"
+            and credentials
+            and credentials.get_secret_value()
+        ):
+            extractor = GigaChatExtractor(
+                credentials.get_secret_value(),
+                settings.gigachat_scope,
+                settings.gigachat_model,
+                settings.gigachat_ca_bundle_file,
+            )
+        engine = MiptAgentEngine(
+            settings.agent_checkpoint_path,
+            timeout_seconds=settings.run_timeout_seconds,
+            extractor=extractor,
+        )
     store = Store(settings.agent_db_path, settings.sse_retention)
     runtime = MiptRuntime(store, service, engine, settings)
 

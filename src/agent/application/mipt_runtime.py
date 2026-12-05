@@ -35,7 +35,7 @@ class MiptRuntime:
         return {
             **capabilities,
             "group_details": self.service.repository.list_groups(),
-            "llm_configured": False,
+            "llm_configured": getattr(self.engine, "extractor", None) is not None,
             "planning_mode": "deterministic",
             "starter_prompts": [
                 "Подбери поездку в Стамбул на 5 ночей, бюджет до 180000 рублей.",
@@ -53,6 +53,7 @@ class MiptRuntime:
 
     def public(self, snapshot):
         result = copy.deepcopy(snapshot)
+        result.pop("trip_constraints", None)
         all_messages = result["messages"]
         result["messages"] = all_messages[-50:]
         result["messages_before"] = all_messages[-51]["id"] if len(all_messages) > 50 else None
@@ -150,14 +151,26 @@ class MiptRuntime:
             )
 
     async def set_group(self, sid, group_id):
-        group = self.service.repository.get_group(group_id)
+        group = self.service.repository.get_group(group_id) if group_id else None
+        changed = False
 
         def change(snapshot):
+            nonlocal changed
+            if snapshot["group_id"] == group_id:
+                return
+            changed = True
             snapshot["group_id"] = group_id
             snapshot["result"] = None
-            snapshot["session"]["title"] = f"Поездка: {group['destination']}"
+            snapshot.pop("trip_constraints", None)
+            snapshot["active_run"] = None
+            snapshot["session"]["title"] = (
+                f"Поездка: {group['destination']}" if group else "Новая поездка"
+            )
 
-        return await self.edit(sid, change, receipt=self.public)
+        updated = await self.edit(sid, change, receipt=self.public)
+        if changed:
+            self.cancel_task(sid)
+        return self.public(updated)
 
     def cancel_task(self, sid):
         task = self.tasks.get(sid)
@@ -194,6 +207,7 @@ class MiptRuntime:
             if group_id and snapshot.get("group_id") != group_id:
                 snapshot["group_id"] = group_id
                 snapshot["result"] = None
+                snapshot.pop("trip_constraints", None)
             snapshot["active_run"] = run
             if not message_id:
                 snapshot["messages"].append(
@@ -223,7 +237,6 @@ class MiptRuntime:
         try:
             async with asyncio.timeout(self.settings.run_timeout_seconds):
                 await self.engine.run(self, sid, run_id, text, message_id)
-            await self.finish(sid, run_id, "completed")
         except asyncio.CancelledError:
             try:
                 await self.finish(sid, run_id, "cancelled")
@@ -261,7 +274,7 @@ class MiptRuntime:
             [("run.updated", {"run_id": run_id, "status": "running", "description": label})],
         )
 
-    async def complete(self, sid, run_id, result):
+    async def complete(self, sid, run_id, result, constraints=None):
         text = result.get("decision_rationale") or result.get("answer") or "Запрос обработан."
         message = {
             "id": identifier("m"),
@@ -275,10 +288,22 @@ class MiptRuntime:
 
         def change(snapshot):
             snapshot["result"] = result
+            if constraints is not None:
+                snapshot["trip_constraints"] = constraints
+            # Commit the result, constraints and terminal status together.
+            snapshot["active_run"]["status"] = "completed"
             snapshot["results"] = [*snapshot.get("results", []), {"run_id": run_id, **result}][-20:]
             snapshot["messages"].append(message)
 
-        await self.edit(sid, change, run_id, [("message.updated", message)])
+        await self.edit(
+            sid,
+            change,
+            run_id,
+            [
+                ("message.updated", message),
+                ("run.updated", {"run_id": run_id, "status": "completed"}),
+            ],
+        )
 
     async def assistant(self, sid, run_id, text):
         message = {

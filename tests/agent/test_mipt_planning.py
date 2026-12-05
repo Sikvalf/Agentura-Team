@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from agent.domain.mipt_models import TripConstraints
 from agent.domain.mipt_planning import MiptPlanner
 from agent.domain.mipt_understanding import parse_user_request
 from agent.integrations.mipt_sqlite import MiptRepository
@@ -108,6 +109,34 @@ def test_new_direct_requirement_has_no_valid_family_flight(planner):
 
 def test_q003_reference_budget_contradiction_remains_explicit(planner):
     result = run_case(planner, "Q-003")
-    assert result.outcome_type == "clarification"
-    assert result.estimated_total_price_rub is None
-    assert any("minimum=128005, budget=120000" in issue for issue in result.issues)
+    assert result.outcome_type == "recommendation"
+    assert result.budget_rub == 120000
+    assert result.estimated_total_price_rub == 128005
+    assert result.price_breakdown == {"flight": 69800, "hotel": 58205}
+    assert result.budget_condition.model_dump() == {
+        "minimum_budget_rub": 128005,
+        "increase_rub": 8005,
+    }
+
+
+@pytest.mark.parametrize(
+    ("constraints", "budget_delta", "outcome"),
+    [
+        (TripConstraints(budget_rub=120000), None, "clarification"),
+        (TripConstraints(reject_if_impossible=True), -20000, "rejection"),
+        (TripConstraints(budget_rub=120000), -1000, "clarification"),
+    ],
+)
+def test_over_budget_plan_stays_unavailable_outside_the_conditional_offer(
+    planner, constraints, budget_delta, outcome
+):
+    result = planner.plan("G-0004", constraints, budget_delta)
+    assert result.outcome_type == outcome
+    assert result.budget_condition is None
+    assert result.recommended_flight_id is None
+
+
+def test_packaged_hotel_and_comparison_hotel_are_explicit(planner):
+    result = run_case(planner, "Q-002")
+    assert result.tour_hotel_id == "HT-101"
+    assert result.price_breakdown == {"tour": 214700}

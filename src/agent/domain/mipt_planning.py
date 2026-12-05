@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import date, time
+from datetime import date, time, timedelta
 from itertools import product
 from typing import Any
 
 from agent.integrations.mipt_sqlite import MiptRepository
 
-from .mipt_models import TripConstraints, TripResult
+from .mipt_models import BudgetCondition, TripConstraints, TripResult
 
 
 def _before_07(value: str) -> bool:
@@ -56,17 +56,40 @@ class MiptPlanner:
         destination = overrides.destination or group["destination"]
         start_date = overrides.start_date or date.fromisoformat(group["start_date"])
         end_date = overrides.end_date or date.fromisoformat(group["end_date"])
+        if overrides.nights is not None and overrides.end_date is None:
+            try:
+                end_date = start_date + timedelta(days=overrides.nights)
+            except (OverflowError, ValueError):
+                end_date = start_date
         nights = (end_date - start_date).days
         budget = overrides.budget_rub
         if budget is None:
             budget = group["budget_rub"] + (budget_delta_rub or 0)
-        if nights < 1 or budget < 0:
+        if (
+            nights < 1
+            or budget < 0
+            or (overrides.nights is not None and nights != overrides.nights)
+        ):
             return TripResult(
                 outcome_type="clarification",
                 group_id=group_id,
                 destination=destination,
                 decision_rationale="Нужны корректные даты поездки и неотрицательный бюджет.",
                 issues=["INVALID_DATES_OR_BUDGET"],
+            )
+
+        trip_details = {"start_date": start_date, "end_date": end_date, "budget_rub": budget}
+        if (start_date.isoformat(), end_date.isoformat()) != (
+            group["start_date"],
+            group["end_date"],
+        ):
+            return TripResult(
+                outcome_type="clarification",
+                group_id=group_id,
+                destination=destination,
+                decision_rationale="Для этих дат каталог не подтверждает доступность. Уточните даты поездки.",
+                issues=["INVENTORY_DATES_UNAVAILABLE"],
+                **trip_details,
             )
 
         direct_only = overrides.direct_only or _contains(group["group_comment"], "только прям")
@@ -104,7 +127,11 @@ class MiptPlanner:
             item["preference_value"] == "city_center" for item in preferences
         )
         comfort_schedule = _contains(profile_text, "комфортный график")
-        package_allowed = overrides.package_allowed or _contains(profile_text, "пакетный тур")
+        package_allowed = overrides.package_requested or (
+            overrides.package_allowed
+            if "package_allowed" in overrides.model_fields_set
+            else _contains(profile_text, "пакетный тур")
+        )
 
         flights = self.repository.list_flights(group["origin_city"], destination)
         hotels = self.repository.list_hotels(destination)
@@ -171,7 +198,7 @@ class MiptPlanner:
                 overrides,
                 "Нет вариантов, удовлетворяющих обязательным условиям.",
                 alternatives,
-            )
+            ).model_copy(update=trip_details)
 
         combinations = []
         for flight_item, hotel_item in product(valid_flights, valid_hotels):
@@ -196,51 +223,110 @@ class MiptPlanner:
             )
         )
         affordable = [item for item in combinations if item["total"] <= budget]
-        if not affordable:
-            minimum = min(item["total"] for item in combinations)
-            return self._impossible(
+        selected = affordable[0] if affordable else combinations[0]
+        valid_hotel_ids = {item[2]["hotel_id"] for item in valid_hotels}
+        tour_candidates = [
+            tour
+            for tour in tours
+            if package_allowed
+            and tour["includes_flight"]
+            and tour["includes_transfer"]
+            and tour["total_price_rub"] <= budget
+            and tour["hotel_id"] in valid_hotel_ids
+            and not (children and _contains(tour["notes"], "для пары"))
+            and tour["total_price_rub"] * 100 <= selected["total"] * 110
+        ]
+        tour_candidates.sort(key=lambda item: (item["total_price_rub"], item["tour_id"]))
+        tour_details_unknown = bool(
+            free_cancellation
+            or direct_only
+            or baggage_required
+            or avoid_early
+            or avoid_night
+            or children
+        )
+        selected_tour = next(
+            (
+                tour
+                for tour in tour_candidates
+                if not tour_details_unknown and not _contains(tour["notes"], "ручная проверка")
+            ),
+            None,
+        )
+        # An explicitly requested tour can be identified for existing visa escalation.
+        # It still needs manual verification and is never presented as an approved package.
+        unverified_tour = (
+            next(iter(tour_candidates), None)
+            if overrides.package_requested and visa_risk and not free_cancellation
+            else None
+        )
+        if not affordable and not selected_tour:
+            cheapest = min(combinations, key=lambda item: item["total"])
+            minimum = cheapest["total"]
+            flight_id = cheapest["flight"]["flight_id"]
+            hotel_id = cheapest["hotel"]["hotel_id"]
+            increase = minimum - budget
+            if (
+                budget_delta_rub is not None
+                and increase <= -budget_delta_rub
+                and not (overrides.reject_if_impossible or overrides.confirmation_requested)
+                and not (overrides.package_requested or visa_risk or child_under_seven)
+                and overrides.added_child_age is None
+            ):
+                return TripResult(
+                    outcome_type="recommendation",
+                    group_id=group_id,
+                    destination=destination,
+                    recommended_flight_id=flight_id,
+                    recommended_hotel_id=hotel_id,
+                    estimated_total_price_rub=minimum,
+                    budget_condition=BudgetCondition(
+                        minimum_budget_rub=minimum,
+                        increase_rub=increase,
+                    ),
+                    decision_rationale=(
+                        f"Перелёт {flight_id} и отель {hotel_id} стоят {minimum} ₽. "
+                        f"Этот вариант возможен, если вы согласуете увеличение бюджета "
+                        f"с {budget} до {minimum} ₽. Сейчас не хватает {increase} ₽."
+                    ),
+                    issues=["BUDGET_INCREASE_REQUIRES_CONFIRMATION"],
+                    price_breakdown={
+                        "flight": cheapest["flight"]["price_rub"],
+                        "hotel": cheapest["hotel_total"],
+                    },
+                    **trip_details,
+                )
+            price_label = (
+                "известная часть стоимости"
+                if overrides.added_child_age is not None
+                else "стоимость"
+            )
+            result = self._impossible(
                 group_id,
                 destination,
                 overrides,
-                f"Минимальная подходящая сборка стоит {minimum} ₽, что превышает бюджет {budget} ₽.",
+                (
+                    f"Самая дешёвая раздельная сборка по остальным условиям — {flight_id} и "
+                    f"{hotel_id}, {price_label} {minimum} ₽. Это на {increase} ₽ "
+                    f"выше бюджета {budget} ₽."
+                ),
                 alternatives,
                 minimum,
                 budget,
             )
-        selected = affordable[0]
-
-        selected_tour = None
-        if package_allowed and not free_cancellation:
-            tour_candidates = []
-            for tour in tours:
-                if not tour["includes_flight"] or not tour["includes_transfer"]:
-                    continue
-                if tour["total_price_rub"] > budget:
-                    continue
-                if children and _contains(tour["notes"], "для пары"):
-                    continue
-                if tour["hotel_id"] != selected["hotel"]["hotel_id"]:
-                    matching = next(
-                        (item for item in valid_hotels if item[2]["hotel_id"] == tour["hotel_id"]),
-                        None,
-                    )
-                    if matching is None:
-                        continue
-                if tour["total_price_rub"] <= selected["total"] * 1.10:
-                    tour_candidates.append(tour)
-            if tour_candidates:
-                selected_tour = sorted(
-                    tour_candidates, key=lambda item: (item["total_price_rub"], item["tour_id"])
-                )[0]
-        if overrides.package_requested:
-            requested = [
-                tour
-                for tour in tours
-                if tour["total_price_rub"] <= budget
-                and tour["includes_flight"]
-                and tour["includes_transfer"]
-            ]
-            selected_tour = requested[0] if requested else selected_tour
+            return result.model_copy(update=trip_details)
+        if overrides.package_requested and not (selected_tour or unverified_tour):
+            result = self._impossible(
+                group_id,
+                destination,
+                overrides,
+                "Подтверждённого тура под заданные условия нет.",
+                alternatives,
+            )
+            result.issues.append(
+                "TOUR_CONSTRAINTS_UNVERIFIED" if tour_candidates else "NO_ELIGIBLE_TOUR"
+            )
+            return result.model_copy(update=trip_details)
 
         manual_reasons = []
         if visa_risk:
@@ -289,6 +375,8 @@ class MiptPlanner:
         if free_cancellation and tours:
             issues.append("TOUR_CANCELLATION_UNKNOWN: тур не выбран без подтверждённой отмены")
 
+        if unverified_tour and not selected_tour:
+            issues.append("TOUR_CONSTRAINTS_UNVERIFIED")
         if requires_review:
             rationale = (
                 f"Предварительно подходят {flight['flight_id']} и {hotel['hotel_id']}; "
@@ -299,15 +387,20 @@ class MiptPlanner:
             outcome = "escalation"
         elif selected_tour:
             rationale = (
-                f"Пакетный тур {tour_id} включает перелёт, отель и трансфер, стоит {total} ₽ "
+                f"Пакетный тур {tour_id} включает перелёт, отель {selected_tour['hotel_id']} и трансфер, стоит {total} ₽ "
                 f"и отличается от раздельной сборки не более чем на 10%. "
                 f"Базовые рекомендации: {flight['flight_id']} и {hotel['hotel_id']}."
             )
             outcome = "recommendation"
         else:
+            price_label = (
+                "Известная часть стоимости"
+                if overrides.added_child_age is not None
+                else "Стоимость"
+            )
             rationale = (
                 f"Выбраны {flight['flight_id']} и {hotel['hotel_id']}: они проходят обязательные "
-                f"условия и профильные предпочтения. Стоимость — {total} ₽ при бюджете {budget} ₽."
+                f"условия и профильные предпочтения. {price_label} — {total} ₽ при бюджете {budget} ₽."
             )
             outcome = "recommendation"
 
@@ -318,7 +411,10 @@ class MiptPlanner:
             recommended_flight_id=flight["flight_id"],
             recommended_hotel_id=hotel["hotel_id"],
             recommended_tour_id=tour_id,
+            tour_hotel_id=selected_tour["hotel_id"] if selected_tour else None,
             estimated_total_price_rub=total,
+            price_is_partial=overrides.added_child_age is not None,
+            **trip_details,
             decision_rationale=rationale,
             issues=issues,
             applied_rules=applied_rules,
@@ -334,13 +430,14 @@ class MiptPlanner:
             )
             result.estimated_total_price_rub = None
             result.price_breakdown = {}
-            if overrides.package_requested and tour_id:
-                result.recommended_flight_id = None
-                result.recommended_hotel_id = None
-            else:
-                result.recommended_flight_id = None
-                result.recommended_hotel_id = None
+            result.recommended_flight_id = None
+            result.recommended_hotel_id = None
+            if overrides.package_requested and unverified_tour:
+                result.recommended_tour_id = unverified_tour["tour_id"]
+                result.tour_hotel_id = unverified_tour["hotel_id"]
+            elif not overrides.package_requested:
                 result.recommended_tour_id = None
+                result.tour_hotel_id = None
         return result
 
     @staticmethod
