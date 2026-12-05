@@ -239,7 +239,7 @@ export default function App() {
         <div className="brand">
           <span className="brand-mark">А</span>
           <div>
-            <strong>Агентура</strong>
+            <strong>АгенТуры</strong>
             <small>Travel planning · МФТИ</small>
           </div>
         </div>
