@@ -27,7 +27,10 @@ PROMPT = f"""
 Никаких тарифов, цен предложений или идентификаторов перелётов, отелей и туров.
 Для направления используй коды {", ".join(DESTINATIONS)} для Стамбула, Дубая, Бангкока,
 Антальи, Барселоны и Пхукета соответственно. Для других городов верни их название.
-Бюджет указывай в рублях. При относительном изменении бюджета укажи только budget_delta_rub,
+Бюджет указывай в рублях, переводя тысячи: «180 тысяч» — это 180000. Никогда не возвращай
+нулевой бюджет: если сумма непонятна, не включай budget_rub вовсе.
+«Уложиться в N», «бюджет до N», «в пределах N» — это абсолютный budget_rub, а не изменение.
+При относительном изменении («бюджет сократился на N») укажи только budget_delta_rub,
 отрицательный для снижения. Не подставляй дату, если не указан год. Если запрошено
 изменение дат, но точные даты непонятны, верни clarification и вопрос.
 Обычный подбор поездки, например «подбери отель с завтраком», — planning.
@@ -132,6 +135,9 @@ class GigaChatExtractor:
             for key, value in extracted.constraints.model_dump(exclude_unset=True).items()
             if key != "reject_if_impossible" and value is not None and value is not False
         }
+        if patch.get("budget_rub") == 0:
+            # Models sometimes turn «180 тысяч» into 0; zero is never a usable budget.
+            del patch["budget_rub"]
         # Preserve explicit requirements recognized by the deterministic parser.
         patch.update(baseline.constraints.model_dump(exclude_unset=True))
         if patch.get("package_allowed") is False:

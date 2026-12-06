@@ -29,6 +29,13 @@ def run_case(planner, case_id):
     return planner.plan(case["group_id"], understanding.constraints, understanding.budget_delta_rub)
 
 
+def test_parser_reads_softened_absolute_budget_phrases():
+    for text in ("уложиться бы в 180 тысяч", "уложимся в 180000", "бюджет до 180 тыс."):
+        understanding = parse_user_request(f"Хочу в Стамбул, {text}.", "G-0001")
+        assert understanding.constraints.budget_rub == 180000, text
+        assert understanding.budget_delta_rub is None, text
+
+
 def test_family_recommendation_uses_profiles_and_total_budget(planner):
     result = run_case(planner, "Q-001")
     assert result.outcome_type == "recommendation"

@@ -107,7 +107,7 @@ def parse_user_request(user_request: str, group_id: str | None = None) -> Unders
         budget_delta = -_number(delta_match[1]) * (1000 if delta_match[2] else 1)
     else:
         absolute_match = re.search(
-            r"(?:бюджет\s+до|бюджет\s+|в\s+пределах|улож\w+\s+в|максимум\s+)\s*([\d\s]+)(тыс\w*)?",
+            r"(?:бюджет\s+до|бюджет\s+|в\s+пределах|улож\w+(?:\s+бы)?\s+в|максимум\s+)\s*([\d\s]+)(тыс\w*)?",
             normalized,
         )
         if absolute_match:

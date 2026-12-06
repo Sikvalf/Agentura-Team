@@ -50,6 +50,36 @@ async def test_extractor_does_not_weaken_explicit_requirements(monkeypatch):
     assert len(requests) == 3
 
 
+async def test_extractor_drops_zero_budget_invented_by_the_model(monkeypatch):
+    def respond(request):
+        if request.url.path.endswith("/oauth"):
+            return httpx.Response(200, json={"access_token": "test-token"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"intent": "planning", "constraints": {"budget_rub": 0}}
+                            ),
+                        },
+                    },
+                ],
+            },
+        )
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        gigachat.httpx,
+        "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    extractor = gigachat.GigaChatExtractor("test-key", "GIGACHAT_API_PERS", "test-model")
+    result = await extractor.extract("Денег немного, примерно сто восемьдесят тысяч.", "G-0001")
+    assert "budget_rub" not in result.constraints.model_dump(exclude_unset=True)
+
+
 async def test_extractor_rejects_invalid_model_payload(monkeypatch):
     def respond(request):
         if request.url.path.endswith("/oauth"):
