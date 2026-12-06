@@ -112,6 +112,15 @@ def parse_user_request(user_request: str, group_id: str | None = None) -> Unders
         )
         if absolute_match:
             constraints.budget_rub = _number(absolute_match[1]) * (1000 if absolute_match[2] else 1)
+        else:
+            money_match = re.search(
+                r"(?:за|на|в)\s+([\d][\d\s]*?)\s*(тыс\w*|рубл\w*|руб|₽)", normalized
+            )
+            if money_match:
+                amount = _number(money_match[1])
+                constraints.budget_rub = (
+                    amount * 1000 if money_match[2].startswith("тыс") else amount
+                )
 
     is_info = any(
         marker in normalized

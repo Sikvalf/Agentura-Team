@@ -30,7 +30,13 @@ def run_case(planner, case_id):
 
 
 def test_parser_reads_softened_absolute_budget_phrases():
-    for text in ("уложиться бы в 180 тысяч", "уложимся в 180000", "бюджет до 180 тыс."):
+    for text in (
+        "уложиться бы в 180 тысяч",
+        "уложимся в 180000",
+        "бюджет до 180 тыс.",
+        "за 180 000 рублей",
+        "на 180 тысяч",
+    ):
         understanding = parse_user_request(f"Хочу в Стамбул, {text}.", "G-0001")
         assert understanding.constraints.budget_rub == 180000, text
         assert understanding.budget_delta_rub is None, text

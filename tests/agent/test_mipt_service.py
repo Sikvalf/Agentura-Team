@@ -21,6 +21,19 @@ def service(tmp_path):
     return MiptTravelService(database, DATA_ROOT / "documents")
 
 
+def test_provider_outage_degrades_to_baseline_planning(service):
+    from agent.domain.mipt_models import Understanding
+
+    understanding = Understanding(group_id="G-0001", intent="planning", provider_unavailable=True)
+    result, _ = service.execute("Подбери поездку.", understanding)
+    assert result.outcome_type == "recommendation"
+
+    outage = Understanding(group_id="G-0001", intent="clarification", provider_unavailable=True)
+    result, _ = service.execute("Непонятный запрос.", outage)
+    assert result.outcome_type == "clarification"
+    assert result.issues == ["GIGACHAT_UNAVAILABLE"]
+
+
 def test_missing_group_and_unknown_group_are_clarifications(service):
     missing = service.handle("Хочу в отпуск в июле, подберите хороший вариант.")
     assert missing.outcome_type == "clarification"

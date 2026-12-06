@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TypedDict
@@ -14,6 +15,8 @@ from agent.domain.mipt_models import MiptDecision, Understanding
 from agent.domain.mipt_understanding import parse_user_request
 from agent.integrations.gigachat import ExtractionUnavailable, GigaChatExtractor
 from agent.observability.tracing import callbacks, flush
+
+logger = logging.getLogger(__name__)
 
 active_runtime: ContextVar[Any] = ContextVar("mipt_agent_runtime")
 
@@ -115,12 +118,10 @@ class MiptAgentEngine:
             try:
                 result = await self.extractor.extract(text, group_id)
             except ExtractionUnavailable:
-                result = Understanding(
-                    group_id=group_id,
-                    intent="clarification",
-                    provider_unavailable=True,
-                    questions=["GigaChat сейчас не разобрал запрос. Повторите его чуть позже."],
-                )
+                # Degrade to the deterministic parser instead of failing the request.
+                logger.warning("GigaChat unavailable, falling back to the baseline parser")
+                result = parse_user_request(text, group_id)
+                result.provider_unavailable = True
         return {"understanding": result.model_dump(mode="json", exclude_unset=True)}
 
     async def _decide(self, state: MiptGraphState, config) -> dict:
