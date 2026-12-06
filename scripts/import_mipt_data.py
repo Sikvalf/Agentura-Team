@@ -6,6 +6,7 @@ import argparse
 import csv
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -197,7 +198,9 @@ def import_mipt_data(data_dir: Path = DEFAULT_DATA_DIR, output: Path = DEFAULT_O
     if temporary.exists():
         temporary.unlink()
     try:
-        with sqlite3.connect(temporary) as db:
+        # sqlite3's context manager commits but does not close the connection,
+        # and Windows refuses os.replace while the target is still open.
+        with closing(sqlite3.connect(temporary)) as db, db:
             db.executescript(SCHEMA)
             for table, (filename, converters) in TABLES.items():
                 rows = read_rows(data_dir / filename, converters)

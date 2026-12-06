@@ -248,6 +248,8 @@ def main() -> int:
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered + "\n", encoding="utf-8")
+    # Windows consoles often use legacy encodings that cannot print characters like ₽.
+    sys.stdout.reconfigure(errors="replace")
     print(rendered)
 
     unresolved = [
