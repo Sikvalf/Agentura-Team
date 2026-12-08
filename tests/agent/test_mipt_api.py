@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from agent.application.mipt_service import MiptTravelService
 from agent.config import Settings
 from agent.main import create_app
+from agent.persistence.accounts import SESSION_COOKIE, Accounts
 from scripts.import_mipt_data import import_mipt_data
 from scripts.run_mipt_qa import DEFAULT_DIALOGUES, load_cases
 
@@ -72,6 +73,120 @@ def wait_run(client, session_id):
             return state
         time.sleep(0.01)
     raise AssertionError("Run did not finish")
+
+
+def test_account_profile_and_private_history_across_browser_sessions(client):
+    auth = "/api/v1/auth"
+    profile = "/api/v1/profile"
+    password = "same long password for two travelers"
+    first = {"email": "One@Example.test", "password": password, "display_name": "Анна"}
+    second = {**first, "email": "two@example.test"}
+    registration = client.post(f"{auth}/register", json=first)
+    assert registration.status_code == 201, registration.text
+    assert registration.json()["user"]["email"] == "one@example.test"
+    assert set(registration.json()["user"]) == {
+        "id",
+        "email",
+        "display_name",
+        "default_group_id",
+        "role",
+    }
+    cookie = registration.headers.get_list("set-cookie")[0]
+    assert "HttpOnly" in cookie and "SameSite=strict" in cookie
+    assert registration.headers["cache-control"] == "no-store"
+
+    assert (
+        client.put(profile, json={"display_name": "Анна", "default_group_id": "G-9999"}).status_code
+        == 404
+    )
+    assert (
+        client.put(
+            profile, json={"display_name": "Анна", "default_group_id": "G-0002", "role": "admin"}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.put(profile, json={"display_name": "Анна", "default_group_id": "G-0002"}).status_code
+        == 200
+    )
+    trip = create_session(client)
+    trip_id = trip["session"]["id"]
+    assert trip["group_id"] == "G-0002"
+    assert post(client, "/api/v1/sessions", {"group_id": None}).json()["group_id"] is None
+    assert client.get("/api/v1/admin/diagnostics").status_code == 403
+
+    old_token = client.cookies[SESSION_COOKIE]
+    assert (
+        client.post(f"{auth}/logout", headers={"Origin": "https://other.example"}).status_code
+        == 403
+    )
+    assert client.post(f"{auth}/logout").status_code == 204
+    client.cookies.clear()
+    assert client.get(f"/api/v1/sessions/{trip_id}").status_code == 404
+    assert client.get("/api/v1/admin/diagnostics").status_code == 401
+    assert client.post(f"{auth}/register", json=second).status_code == 201
+    assert client.get(f"/api/v1/sessions/{trip_id}").status_code == 404
+
+    store = client.app.state.runtime.store
+    with sqlite3.connect(store.path) as db:
+        salts = db.execute("SELECT password_salt, password_hash FROM accounts").fetchall()
+        digest, expires_at = db.execute(
+            "SELECT digest, expires_at FROM account_sessions"
+        ).fetchone()
+    assert len({row[0] for row in salts}) == len({row[1] for row in salts}) == 2
+    assert all(len(salt) == 16 and len(digest) == 32 for salt, digest in salts)
+    assert digest != client.cookies[SESSION_COOKIE].encode() and expires_at > time.time()
+
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE, old_token)
+    assert client.get(f"{auth}/me").json()["user"] is None
+    client.cookies.clear()
+    assert (
+        client.post(
+            f"{auth}/login", json={"email": first["email"], "password": "wrong"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            f"{auth}/login", json={"email": first["email"], "password": password}
+        ).status_code
+        == 200
+    )
+    assert client.cookies[SESSION_COOKIE] != old_token
+    assert client.get(f"/api/v1/sessions/{trip_id}").status_code == 200
+    assert client.get(f"{auth}/me").json()["user"]["default_group_id"] == "G-0002"
+
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE account_sessions SET expires_at = ?", (int(time.time()) - 1,))
+    assert client.get(f"/api/v1/sessions/{trip_id}").status_code == 401
+
+
+def test_admin_diagnostics_and_optional_guest_access(client):
+    runtime = client.app.state.runtime
+    runtime.settings.allow_guest_trips = False
+    assert post(client, "/api/v1/sessions").status_code == 401
+    assert client.get("/api/v1/auth/me").json()["guest_trips_enabled"] is False
+    email = "operator@example.test"
+    password = "operator passphrase"
+    Accounts(runtime.store).register(email, password, "Оператор", role="admin")
+    assert (
+        client.post("/api/v1/auth/login", json={"email": email, "password": password}).status_code
+        == 200
+    )
+    trip = create_session(client, "G-0001")["session"]["id"]
+    run = send(client, trip, QA["Q-001"]["user_request"])
+    wait_run(client, trip)
+    response = client.get("/api/v1/admin/diagnostics")
+    assert response.status_code == 200
+    diagnostics = response.json()
+    assert diagnostics["accounts"] == diagnostics["sessions"] == 1
+    recent = diagnostics["recent_sessions"][0]
+    assert recent["session_id"] == trip
+    assert recent["run_id"] == run["run_id"]
+    assert recent["status"] == "completed"
+    assert set(recent) == {"session_id", "run_id", "status", "group_id", "updated_at", "outcome"}
+    assert email not in response.text and QA["Q-001"]["user_request"] not in response.text
 
 
 def test_recommendation_via_api_persists_result_and_checkpoint(client):
