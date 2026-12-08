@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     mipt_database_path: str = "data/mipt/travelers.sqlite"
     mipt_documents_dir: str = "data/mipt/documents"
     cookie_secure: bool = False
+    app_origin: str | None = None
+    allow_guest_trips: bool = True
     max_active_runs: int = 8
     run_timeout_seconds: int = 180
     sse_retention: int = 2000

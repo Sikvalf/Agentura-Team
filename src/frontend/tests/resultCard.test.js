@@ -74,7 +74,7 @@ test('info answer exposes its actual policy sources', async () => {
   );
 });
 
-test('chat shows groups and the active request parser from metadata', async (context) => {
+test('planner selects the profile group and keeps engine diagnostics out of the user view', async (context) => {
   context.mock.method(globalThis, 'fetch', async (url) => {
     if (url === '/api/v1/meta') {
       return {
@@ -89,12 +89,21 @@ test('chat shows groups and the active request parser from metadata', async (con
     assert.equal(url, '/api/v1/sessions');
     return { ok: true, json: async () => ({ sessions: [] }) };
   });
-  await withComponent('default', {}, (text, tree) => {
-    assert.match(text, /G-0002/);
-    assert.match(text, /GigaChat/);
-    assert.match(text, /Подбери поездку/);
-    assert.ok(tree.root.findAllByType('option').some((option) => option.props.value === 'G-0002'));
-  });
+  await withComponent(
+    'TravelPlanner',
+    {
+      user: { id: 'account', role: 'traveler', display_name: 'Анна', default_group_id: 'G-0002' },
+    },
+    (text, tree) => {
+      assert.match(text, /G-0002/);
+      assert.doesNotMatch(text, /GigaChat|Администрирование/);
+      assert.match(text, /Подбери поездку/);
+      assert.equal(tree.root.findByType('select').props.value, 'G-0002');
+      assert.ok(
+        tree.root.findAllByType('option').some((option) => option.props.value === 'G-0002'),
+      );
+    },
+  );
 });
 
 test('a conditional plan is shown as requiring a budget increase', async () => {

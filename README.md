@@ -18,6 +18,32 @@ docker compose up --build
 - Интерфейс: http://localhost:8080
 - OpenAPI: http://localhost:8080/docs
 - Healthcheck: http://localhost:8080/health
+- Профиль путешественника: http://localhost:8080/profile
+- Диагностика: http://localhost:8080/admin
+
+### Аккаунты и диагностика
+
+Зарегистрируйтесь на главной странице по имени, email и паролю от 15 символов.
+Укажите в профиле группу по умолчанию из учебного каталога. История поездок доступна
+после входа с другого устройства. Гостевая история остаётся в исходном браузере.
+Email используется как логин. Подтверждение адреса и восстановление пароля по почте
+в текущую версию не входят.
+
+Чтобы создать отдельный аккаунт администратора, выполните команду в терминале
+запущенного Compose-проекта. Пароль вводится интерактивно.
+
+```sh
+docker compose exec agent python -m agent.admin ops@example.org
+```
+
+Для локального backend используйте `uv run python -m agent.admin ops@example.org`.
+Войдите с этим аккаунтом на `/admin`. Панель показывает число аккаунтов и поездок,
+режимы планирования и разбора запросов, ID, статусы и исходы последних поездок.
+
+Аккаунты, хеши паролей, сессии входа и история хранятся в `AGENT_DB_PATH`, в Compose
+это том `agent_data`. Для публичного развёртывания используйте HTTPS,
+установите `COOKIE_SECURE=true` и задайте точный внешний `APP_ORIGIN`.
+Установите `ALLOW_GUEST_TRIPS=false`, чтобы для планирования требовался вход.
 
 Compose запускает два сервиса: `app` (React/nginx) и `agent` (FastAPI). При сборке CSV автоматически импортируются в SQLite. Состояние сессий и checkpoints хранятся в volume `agent_data`; `docker compose down` его не удаляет.
 
@@ -164,6 +190,8 @@ cd ../.. && docker compose --env-file .env.example config --quiet
 | `MIPT_DATABASE_PATH` | `/app/data/mipt/travelers.sqlite` — read-only данные кейса |
 | `MIPT_DOCUMENTS_DIR` | `/app/data/mipt/documents` — правила для RAG |
 | `COOKIE_SECURE` | `false` для localhost HTTP, `true` при HTTPS |
+| `APP_ORIGIN` | Внешний origin для проверки изменяющих запросов за прокси |
+| `ALLOW_GUEST_TRIPS` | `true` для учебного демо, `false` для обязательного входа |
 | `MAX_ACTIVE_RUNS` | 8 одновременных выполнений |
 | `RUN_TIMEOUT_SECONDS` | 180 секунд |
 | `SSE_RETENTION` | 2000 событий на сессию |
