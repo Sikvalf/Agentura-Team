@@ -1,6 +1,7 @@
 """Extract travel constraints from natural language using GigaChat."""
 
 import asyncio
+import json
 import logging
 import re
 import ssl
@@ -12,6 +13,7 @@ import httpx
 
 from agent.domain.mipt_models import RequestExtraction, Understanding
 from agent.domain.mipt_understanding import DESTINATIONS, parse_user_request
+from agent.persistence.run_costs import RunUsage
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +72,7 @@ class GigaChatExtractor:
     def __init__(self, credentials: str, scope: str, model: str, ca_bundle: Path | None = None):
         self._credentials = credentials
         self._scope = scope
-        self._model = model
+        self.model = model
         self._tls = ssl.create_default_context()
         self._tls.load_verify_locations(cafile=ca_bundle or DEFAULT_CA)
         self._lock = asyncio.Lock()
@@ -98,35 +100,54 @@ class GigaChatExtractor:
                 self._expires = time.monotonic() + 25 * 60
             return self._token
 
-    async def _request_extraction(self, client: httpx.AsyncClient, text: str) -> RequestExtraction:
+    max_output_tokens = 650
+
+    def _payload(self, text: str) -> dict:
+        return {
+            "model": self.model,
+            "messages": [{"role": "system", "content": PROMPT}, {"role": "user", "content": text}],
+            "temperature": 0.1,
+            "max_tokens": self.max_output_tokens,
+            "response_format": {"type": "json_schema", "schema": EXTRACTION_SCHEMA, "strict": True},
+        }
+
+    def estimate_input_tokens(self, text: str) -> int:
+        payload = self._payload(text)
+        context = [payload["messages"], payload["response_format"]]
+        characters = len(json.dumps(context, ensure_ascii=False, separators=(",", ":")))
+        return (characters + 2) // 3
+
+    async def _request_extraction(
+        self, client: httpx.AsyncClient, text: str, usage: RunUsage | None
+    ) -> RequestExtraction:
         token = await self._get_token(client)
+        call_id = usage.begin_call() if usage else None
         response = await client.post(
             CHAT_URL,
             headers={"Authorization": f"Bearer {token}"},
-            json={
-                "model": self._model,
-                "messages": [
-                    {"role": "system", "content": PROMPT},
-                    {"role": "user", "content": text},
-                ],
-                "temperature": 0.1,
-                "max_tokens": 650,
-                "response_format": {
-                    "type": "json_schema",
-                    "schema": EXTRACTION_SCHEMA,
-                    "strict": True,
-                },
-            },
+            json=self._payload(text),
         )
         if response.status_code == 401 and self._token == token:
             self._expires = 0
+        try:
+            payload = response.json()
+        except ValueError:
+            response.raise_for_status()
+            raise
+        if usage and isinstance(payload, dict) and isinstance(payload.get("usage"), dict):
+            usage.record(call_id, payload["usage"])
         response.raise_for_status()
-        content = response.json()["choices"][0]["message"]["content"].strip()
+        content = payload["choices"][0]["message"]["content"]
+        if not isinstance(content, str):
+            raise ValueError("Missing model text")
+        content = content.strip()
         if content.startswith("```") and content.endswith("```"):
             content = content.partition("\n")[2][:-3].strip()
         return RequestExtraction.model_validate_json(content)
 
-    async def extract(self, text: str, group_id: str | None) -> Understanding:
+    async def extract(
+        self, text: str, group_id: str | None, *, usage: RunUsage | None = None
+    ) -> Understanding:
         if time.monotonic() < self._retry_after:
             # Recent failure: skip the slow timeout and let the caller degrade at once.
             raise ExtractionUnavailable("GigaChat cooldown after a recent failure")
@@ -136,7 +157,7 @@ class GigaChatExtractor:
         ):
             for attempt in range(2):
                 try:
-                    extracted = await self._request_extraction(client, text)
+                    extracted = await self._request_extraction(client, text, usage)
                     break
                 except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError) as error:
                     status = (

@@ -23,5 +23,5 @@ class Settings(BaseSettings):
     gigachat_scope: Literal["GIGACHAT_API_PERS", "GIGACHAT_API_B2B", "GIGACHAT_API_CORP"] = (
         "GIGACHAT_API_PERS"
     )
-    gigachat_model: str = "GigaChat-3-Lightning"
+    gigachat_model: str = "GigaChat-2-Max"
     gigachat_ca_bundle_file: Path | None = None

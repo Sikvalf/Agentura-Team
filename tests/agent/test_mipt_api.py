@@ -1,14 +1,18 @@
+import asyncio
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from agent.application.mipt_service import MiptTravelService
 from agent.config import Settings
+from agent.integrations import gigachat
 from agent.main import create_app
 from agent.persistence.accounts import SESSION_COOKIE, Accounts
 from scripts.import_mipt_data import import_mipt_data
@@ -181,6 +185,10 @@ def test_admin_diagnostics_and_optional_guest_access(client):
     assert response.status_code == 200
     diagnostics = response.json()
     assert diagnostics["accounts"] == diagnostics["sessions"] == 1
+    cost = diagnostics["run_costs"][0]
+    assert cost["run_id"] == run["run_id"]
+    assert cost["estimated_rub"] == cost["final_rub"] == "0"
+    assert cost["model"] is None and cost["calls"] == 0
     recent = diagnostics["recent_sessions"][0]
     assert recent["session_id"] == trip
     assert recent["run_id"] == run["run_id"]
@@ -336,3 +344,74 @@ def test_q003_returns_a_conditional_plan_and_keeps_the_limit_until_increased(cli
     assert result["budget_condition"] is None
     assert result["recommended_flight_id"] == QA["Q-003"]["expected_entities"]["flight_id"]
     assert result["recommended_hotel_id"] == QA["Q-003"]["expected_entities"]["hotel_id"]
+
+
+@pytest.mark.parametrize("missing_usage", [False, True])
+def test_cost_forecast_and_retried_generation(client, monkeypatch, missing_usage):
+    runtime = client.app.state.runtime
+    runtime.engine.extractor = gigachat.GigaChatExtractor(
+        "test", "GIGACHAT_API_PERS", "GigaChat-2-Max"
+    )
+    email, password = "metrics@example.test", "test passphrase for metrics"
+    Accounts(runtime.store).register(email, password, "Оператор", role="admin")
+    assert client.post("/api/v1/auth/login", json={"email": email, "password": password}).is_success
+    sid = create_session(client, "G-0001")["session"]["id"]
+    dispatched, release = threading.Event(), threading.Event()
+    calls = []
+
+    async def respond(request):
+        if request.url.path.endswith("/oauth"):
+            return httpx.Response(200, json={"access_token": "test-token"})
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            dispatched.set()
+            assert await asyncio.to_thread(release.wait, 10)
+            if missing_usage:
+                raise httpx.ReadTimeout("timeout", request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "usage": {"prompt_tokens": 70, "completion_tokens": 30, "total_tokens": 100},
+                    "choices": [{"message": {"content": "invalid json"}}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "usage": {
+                    "prompt_tokens": 60,
+                    "completion_tokens": 40,
+                    "total_tokens": 100,
+                    "precached_prompt_tokens": 20,
+                },
+                "choices": [{"message": {"content": '{"intent":"planning","constraints":{}}'}}],
+            },
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        gigachat.httpx,
+        "AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    prompt = "Подбери поездку."
+    key = uuid.uuid4().hex
+    run = send(client, sid, prompt, key=key)
+    try:
+        assert dispatched.wait(5)
+        assert send(client, sid, prompt, key=key) == run
+        (initial,) = client.get("/api/v1/admin/diagnostics").json()["run_costs"]
+        assert initial["pending"] and initial["final_rub"] is None
+        assert float(initial["estimated_rub"]) > 0 and initial["calls"] == 1
+        assert "estimated_rub" not in client.get(f"/api/v1/sessions/{sid}").text
+    finally:
+        release.set()
+    assert wait_run(client, sid)["active_run"]["status"] == "completed"
+    (row,) = client.get("/api/v1/admin/diagnostics").json()["run_costs"]
+    assert row["estimated_rub"] == initial["estimated_rub"]
+    assert len(calls) == row["calls"] == 2
+    assert not row["pending"]
+    assert row["reported_calls"] == (1 if missing_usage else 2)
+    assert row["known_tokens"] == (100 if missing_usage else 200)
+    assert row["known_rub"] == ("0.065000" if missing_usage else "0.130000")
+    assert row["final_rub"] == (None if missing_usage else "0.130000")

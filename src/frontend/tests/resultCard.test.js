@@ -126,3 +126,40 @@ test('a conditional plan is shown as requiring a budget increase', async () => {
     },
   );
 });
+
+test('admin distinguishes pending, complete and partial GigaChat costs', async () => {
+  const vite = await createServer({
+    server: { middlewareMode: true },
+    appType: 'custom',
+    logLevel: 'silent',
+  });
+  let tree;
+  try {
+    const { RunCosts } = await vite.ssrLoadModule('/src/Admin.jsx');
+    const row = {
+      accepted_at: '2026-01-01T00:00:00Z',
+      model: 'GigaChat-2-Max',
+      estimated_tokens: 1000,
+      estimated_rub: '0.65',
+      calls: 2,
+      reported_calls: 2,
+      known_tokens: 1200,
+    };
+    const rows = [
+      { ...row, run_id: 'a', pending: true },
+      { ...row, run_id: 'b', final_rub: '0.78' },
+      { ...row, run_id: 'c', reported_calls: 1, known_rub: '0.26' },
+      { ...row, run_id: 'd', reported_calls: 0, known_rub: '0' },
+    ];
+    await act(async () => {
+      tree = TestRenderer.create(React.createElement(RunCosts, { rows }));
+    });
+    const text = JSON.stringify(tree.toJSON());
+    for (const value of ['0,65', 'В обработке', '0,78', 'От 0,26', 'Расход неизвестен']) {
+      assert.ok(text.includes(value), value);
+    }
+  } finally {
+    if (tree) await act(async () => tree.unmount());
+    await vite.close();
+  }
+});
