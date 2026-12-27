@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from agent.domain import DomainError
 from agent.persistence.accounts import SESSION_COOKIE, SESSION_TTL
+from agent.persistence.run_costs import recent_costs
 
 Email = Annotated[
     str,
@@ -103,6 +104,7 @@ def accounts_router(accounts, runtime, settings):
         with closing(accounts.store.connect()) as db:
             users = db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
             sessions = db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+            costs = recent_costs(db)
             latest = db.execute(
                 """
                 SELECT id AS session_id, updated_at,
@@ -119,6 +121,7 @@ def accounts_router(accounts, runtime, settings):
             "sessions": sessions,
             "planning_mode": meta["planning_mode"],
             "llm_configured": meta["llm_configured"],
+            "run_costs": costs,
             "recent_sessions": [dict(row) for row in latest],
         }
 

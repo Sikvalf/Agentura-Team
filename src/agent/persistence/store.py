@@ -6,6 +6,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from agent.persistence import run_costs
+
 
 def identifier(prefix):
     return f"{prefix}_{uuid.uuid4().hex}"
@@ -50,6 +52,7 @@ class Store:
                 );
                 PRAGMA user_version=1;
             """)
+            db.executescript(run_costs.SCHEMA)
             for row in db.execute("SELECT id,snapshot FROM sessions").fetchall():
                 snapshot = json.loads(row["snapshot"])
                 run = snapshot.get("active_run")
