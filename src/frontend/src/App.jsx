@@ -1,4 +1,7 @@
 import React from 'react';
+import Admin from './Admin.jsx';
+import { Brand, GroupOptions, Profile, SignIn, destinationName } from './AccountViews.jsx';
+import { request } from './api.js';
 
 const OUTCOMES = {
   recommendation: ['Рекомендация', 'success'],
@@ -8,23 +11,7 @@ const OUTCOMES = {
   escalation: ['Ручная проверка', 'warning'],
 };
 
-async function request(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.method && options.method !== 'GET'
-        ? { 'Idempotency-Key': crypto.randomUUID() }
-        : {}),
-      ...options.headers,
-    },
-  });
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.error?.message || 'Не удалось выполнить запрос');
-  }
-  return data;
-}
+const PRICE_ITEMS = { flight: 'Перелёт', hotel: 'Отель', tour: 'Пакетный тур' };
 
 function money(value) {
   return value == null ? '—' : `${new Intl.NumberFormat('ru-RU').format(value)} ₽`;
@@ -34,11 +21,8 @@ export function ResultCard({ result }) {
   if (!result) {
     return (
       <section className="empty-result">
-        <span className="eyebrow">Результат</span>
-        <h2>Здесь появится решение</h2>
-        <p>
-          ID перелёта и отеля, стоимость, правила и ограничения будут показаны без скрытых расчётов.
-        </p>
+        <h2>Ваш маршрут</h2>
+        <p>После запроса здесь появятся варианты поездки, стоимость и условия.</p>
       </section>
     );
   }
@@ -58,8 +42,7 @@ export function ResultCard({ result }) {
     <section className="result-card">
       <div className="result-heading">
         <div>
-          <span className="eyebrow">Результат агента</span>
-          <h2>{result.destination || 'Ответ по правилам сервиса'}</h2>
+          <h2>{destinationName(result.destination) || 'Ответ по правилам сервиса'}</h2>
         </div>
         <span className={`status ${tone}`}>{label}</span>
       </div>
@@ -97,7 +80,7 @@ export function ResultCard({ result }) {
           <div className="breakdown">
             {Object.entries(result.price_breakdown).map(([name, value]) => (
               <div key={name}>
-                <span>{name}</span>
+                <span>{PRICE_ITEMS[name] || name}</span>
                 <strong>{money(value)}</strong>
               </div>
             ))}
@@ -139,22 +122,26 @@ export function ResultCard({ result }) {
   );
 }
 
-export default function App() {
+export function TravelPlanner({ user, onAccount, onLogout, onExpired }) {
   const [meta, setMeta] = React.useState(null);
   const [sessions, setSessions] = React.useState([]);
   const [current, setCurrent] = React.useState(null);
-  const [groupId, setGroupId] = React.useState('G-0001');
+  const [groupId, setGroupId] = React.useState(user?.default_group_id || '');
   const [input, setInput] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState('');
+  const messagesRef = React.useRef(null);
+
+  function showError(error) {
+    if (error.status === 401 && onExpired) onExpired();
+    else setError(error.message);
+  }
 
   async function loadSessions(selectFirst = false) {
     const data = await request('/api/v1/sessions');
     setSessions(data.sessions);
     if (selectFirst && data.sessions[0]) {
-      const state = await request(`/api/v1/sessions/${data.sessions[0].id}`);
-      setCurrent(state);
-      setGroupId(state.group_id || '');
+      await openSession(data.sessions[0].id);
     }
   }
 
@@ -164,15 +151,20 @@ export default function App() {
         setMeta(data);
         return loadSessions(true);
       })
-      .catch((error) => setError(error.message));
+      .catch(showError);
   }, []);
+
+  React.useEffect(() => {
+    const messages = messagesRef.current;
+    if (messages) messages.scrollTop = messages.scrollHeight;
+  }, [current?.session.id, current?.messages.length, current?.active_run?.status]);
 
   async function waitForRun(sessionId) {
     for (let attempt = 0; attempt < 240; attempt += 1) {
       const state = await request(`/api/v1/sessions/${sessionId}`);
       setCurrent(state);
       if (!['queued', 'running'].includes(state.active_run?.status)) return state;
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
     throw new Error('Выполнение занимает слишком много времени');
   }
@@ -198,7 +190,7 @@ export default function App() {
       await waitForRun(state.session.id);
       await loadSessions();
     } catch (error) {
-      setError(error.message);
+      showError(error);
     } finally {
       setBusy(false);
     }
@@ -217,17 +209,28 @@ export default function App() {
       await loadSessions();
     } catch (error) {
       setGroupId(current.group_id || '');
-      setError(error.message);
+      showError(error);
     } finally {
       setBusy(false);
     }
   }
 
-  async function chooseSession(id) {
+  async function openSession(id) {
     setError('');
-    const state = await request(`/api/v1/sessions/${id}`);
-    setCurrent(state);
-    setGroupId(state.group_id || '');
+    setBusy(true);
+    try {
+      const state = await request(`/api/v1/sessions/${id}`);
+      setCurrent(state);
+      setGroupId(state.group_id || '');
+      if (['queued', 'running'].includes(state.active_run?.status)) {
+        await waitForRun(id);
+        await loadSessions();
+      }
+    } catch (error) {
+      showError(error);
+    } finally {
+      setBusy(false);
+    }
   }
 
   const groups = meta?.group_details || [];
@@ -236,81 +239,83 @@ export default function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-mark">А</span>
-          <div>
-            <strong>АгенТуры</strong>
-            <small>Travel planning · МФТИ</small>
-          </div>
-        </div>
+        <Brand />
         <button
           className="new-trip"
           disabled={busy}
           onClick={() => {
             setCurrent(null);
+            setGroupId(user?.default_group_id || '');
             setInput('');
             setError('');
           }}
         >
-          + Новый запрос
+          + Новая поездка
         </button>
-        <span className="side-label">История</span>
-        <nav className="session-list">
+        <span className="side-label">Мои поездки</span>
+        <nav className="session-list" aria-label="Мои поездки">
           {sessions.map((item) => (
             <button
               key={item.id}
               className={current?.session.id === item.id ? 'active' : ''}
               disabled={busy}
-              onClick={() => chooseSession(item.id)}
+              onClick={() => openSession(item.id)}
             >
               <span>{item.title}</span>
               <small>{item.group_id || 'Без группы'}</small>
             </button>
           ))}
-          {!sessions.length && <p className="muted">Пока нет сохранённых запросов</p>}
+          {!sessions.length && <p className="muted">Сохранённых поездок пока нет</p>}
         </nav>
         <div className="side-foot">
-          <span className="pulse" />{' '}
-          {meta?.llm_configured ? 'Разбор запроса · GigaChat' : 'Разбор запроса · локальный'}
+          {user ? (
+            <>
+              <a href="/profile">
+                {user.display_name}
+                <small>Профиль путешественника</small>
+              </a>
+              {user.role === 'admin' && <a href="/admin">Администрирование</a>}
+              <button className="text-button" onClick={onLogout}>
+                Выйти
+              </button>
+            </>
+          ) : (
+            <button className="text-button" onClick={onAccount}>
+              Войти в аккаунт
+            </button>
+          )}
         </div>
       </aside>
 
       <main className="main-panel">
         <header className="topbar">
           <div>
-            <span className="eyebrow">Учебный travel-агент</span>
-            <h1>От запроса к проверяемому решению</h1>
+            <h1>Планировщик поездок</h1>
+            <p>Подбор перелётов и отелей по учебному каталогу МФТИ.</p>
           </div>
-          <label className="group-picker">
-            Группа
+          <div className="group-picker">
+            <label htmlFor="planner-group">Группа</label>
             <select
+              id="planner-group"
               value={groupId}
               onChange={(event) => changeGroup(event.target.value)}
-              disabled={busy}
+              disabled={busy || !meta}
             >
-              <option value="">Не выбрана</option>
-              {groups.map((group) => (
-                <option key={group.group_id} value={group.group_id}>
-                  {group.group_id} · {group.destination}
-                </option>
-              ))}
+              <GroupOptions groups={groups} />
             </select>
-          </label>
+          </div>
         </header>
 
         <div className="content-grid">
-          <section className="chat-panel">
-            <div className="messages">
+          <section className="chat-panel" aria-label="Обсуждение поездки">
+            <div className="messages" ref={messagesRef} role="log" aria-live="polite">
               {!current?.messages.length && (
                 <div className="welcome">
-                  <span className="eyebrow">Начните с готового сценария</span>
-                  <h2>Что нужно подобрать?</h2>
-                  <p>
-                    Выберите группу и отправьте запрос. Для справочных вопросов группа не нужна.
-                  </p>
+                  <h2>Куда хотите поехать?</h2>
+                  <p>Укажите направление, даты и бюджет или выберите готовую группу.</p>
                   <div className="prompt-list">
                     {(meta?.starter_prompts || []).map((prompt) => (
-                      <button key={prompt} onClick={() => send(prompt)}>
+                      <button key={prompt} disabled={busy} onClick={() => send(prompt)}>
                         {prompt}
                         <span>↗</span>
                       </button>
@@ -333,6 +338,8 @@ export default function App() {
             </div>
             <div className="composer">
               <textarea
+                aria-label="Запрос о поездке"
+                disabled={busy}
                 value={input}
                 onChange={(event) => setInput(event.target.value)}
                 onKeyDown={(event) => {
@@ -342,6 +349,7 @@ export default function App() {
                   }
                 }}
                 placeholder="Например: нужен Бангкок, багаж обязательно включён…"
+                maxLength={12000}
                 rows={3}
               />
               <div className="composer-foot">
@@ -362,5 +370,95 @@ export default function App() {
         )}
       </main>
     </div>
+  );
+}
+
+export default function App() {
+  const [account, setAccount] = React.useState(null);
+  const [guest, setGuest] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const path = window.location.pathname.replace(/\/+$/, '') || '/';
+
+  async function loadAccount() {
+    setError('');
+    try {
+      setAccount(await request('/api/v1/auth/me'));
+    } catch (error) {
+      setError(error.message);
+    }
+  }
+
+  React.useEffect(() => {
+    loadAccount();
+  }, []);
+
+  function updateUser(user) {
+    setAccount((account) => ({ ...account, user }));
+  }
+
+  async function logout() {
+    try {
+      await request('/api/v1/auth/logout', { method: 'POST' });
+      setGuest(false);
+      updateUser(null);
+    } catch (error) {
+      setError(error.message);
+    }
+  }
+
+  if (!account) {
+    return (
+      <main className="standalone-panel">
+        <Brand />
+        {error ? (
+          <div role="alert">
+            <p>{error}</p>
+            <button className="send" onClick={loadAccount}>
+              Повторить
+            </button>
+          </div>
+        ) : (
+          <p role="status">Загружаем приложение…</p>
+        )}
+      </main>
+    );
+  }
+
+  const user = account.user;
+  let view;
+  if (!user && (path !== '/' || !guest)) {
+    view = (
+      <SignIn
+        admin={path === '/admin'}
+        allowGuest={path === '/' && account.guest_trips_enabled}
+        onGuest={() => setGuest(true)}
+        onLogin={updateUser}
+      />
+    );
+  } else if (path === '/admin') {
+    view = <Admin user={user} onLogout={logout} />;
+  } else if (path === '/profile') {
+    view = <Profile user={user} onSave={updateUser} />;
+  } else {
+    view = (
+      <TravelPlanner
+        key={user?.id || 'guest'}
+        user={user}
+        onAccount={() => setGuest(false)}
+        onLogout={logout}
+        onExpired={loadAccount}
+      />
+    );
+  }
+  return (
+    <>
+      {view}
+      {error && (
+        <div className="error-toast" role="alert">
+          {error}
+          <button onClick={() => setError('')}>Закрыть</button>
+        </div>
+      )}
+    </>
   );
 }

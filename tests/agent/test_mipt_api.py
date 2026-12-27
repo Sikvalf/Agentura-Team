@@ -1,15 +1,20 @@
+import asyncio
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from agent.application.mipt_service import MiptTravelService
 from agent.config import Settings
+from agent.integrations import gigachat
 from agent.main import create_app
+from agent.persistence.accounts import SESSION_COOKIE, Accounts
 from scripts.import_mipt_data import import_mipt_data
 from scripts.run_mipt_qa import DEFAULT_DIALOGUES, load_cases
 
@@ -72,6 +77,124 @@ def wait_run(client, session_id):
             return state
         time.sleep(0.01)
     raise AssertionError("Run did not finish")
+
+
+def test_account_profile_and_private_history_across_browser_sessions(client):
+    auth = "/api/v1/auth"
+    profile = "/api/v1/profile"
+    password = "same long password for two travelers"
+    first = {"email": "One@Example.test", "password": password, "display_name": "Анна"}
+    second = {**first, "email": "two@example.test"}
+    registration = client.post(f"{auth}/register", json=first)
+    assert registration.status_code == 201, registration.text
+    assert registration.json()["user"]["email"] == "one@example.test"
+    assert set(registration.json()["user"]) == {
+        "id",
+        "email",
+        "display_name",
+        "default_group_id",
+        "role",
+    }
+    cookie = registration.headers.get_list("set-cookie")[0]
+    assert "HttpOnly" in cookie and "SameSite=strict" in cookie
+    assert registration.headers["cache-control"] == "no-store"
+
+    assert (
+        client.put(profile, json={"display_name": "Анна", "default_group_id": "G-9999"}).status_code
+        == 404
+    )
+    assert (
+        client.put(
+            profile, json={"display_name": "Анна", "default_group_id": "G-0002", "role": "admin"}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.put(profile, json={"display_name": "Анна", "default_group_id": "G-0002"}).status_code
+        == 200
+    )
+    trip = create_session(client)
+    trip_id = trip["session"]["id"]
+    assert trip["group_id"] == "G-0002"
+    assert post(client, "/api/v1/sessions", {"group_id": None}).json()["group_id"] is None
+    assert client.get("/api/v1/admin/diagnostics").status_code == 403
+
+    old_token = client.cookies[SESSION_COOKIE]
+    assert (
+        client.post(f"{auth}/logout", headers={"Origin": "https://other.example"}).status_code
+        == 403
+    )
+    assert client.post(f"{auth}/logout").status_code == 204
+    client.cookies.clear()
+    assert client.get(f"/api/v1/sessions/{trip_id}").status_code == 404
+    assert client.get("/api/v1/admin/diagnostics").status_code == 401
+    assert client.post(f"{auth}/register", json=second).status_code == 201
+    assert client.get(f"/api/v1/sessions/{trip_id}").status_code == 404
+
+    store = client.app.state.runtime.store
+    with sqlite3.connect(store.path) as db:
+        salts = db.execute("SELECT password_salt, password_hash FROM accounts").fetchall()
+        digest, expires_at = db.execute(
+            "SELECT digest, expires_at FROM account_sessions"
+        ).fetchone()
+    assert len({row[0] for row in salts}) == len({row[1] for row in salts}) == 2
+    assert all(len(salt) == 16 and len(digest) == 32 for salt, digest in salts)
+    assert digest != client.cookies[SESSION_COOKIE].encode() and expires_at > time.time()
+
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE, old_token)
+    assert client.get(f"{auth}/me").json()["user"] is None
+    client.cookies.clear()
+    assert (
+        client.post(
+            f"{auth}/login", json={"email": first["email"], "password": "wrong"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            f"{auth}/login", json={"email": first["email"], "password": password}
+        ).status_code
+        == 200
+    )
+    assert client.cookies[SESSION_COOKIE] != old_token
+    assert client.get(f"/api/v1/sessions/{trip_id}").status_code == 200
+    assert client.get(f"{auth}/me").json()["user"]["default_group_id"] == "G-0002"
+
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE account_sessions SET expires_at = ?", (int(time.time()) - 1,))
+    assert client.get(f"/api/v1/sessions/{trip_id}").status_code == 401
+
+
+def test_admin_diagnostics_and_optional_guest_access(client):
+    runtime = client.app.state.runtime
+    runtime.settings.allow_guest_trips = False
+    assert post(client, "/api/v1/sessions").status_code == 401
+    assert client.get("/api/v1/auth/me").json()["guest_trips_enabled"] is False
+    email = "operator@example.test"
+    password = "operator passphrase"
+    Accounts(runtime.store).register(email, password, "Оператор", role="admin")
+    assert (
+        client.post("/api/v1/auth/login", json={"email": email, "password": password}).status_code
+        == 200
+    )
+    trip = create_session(client, "G-0001")["session"]["id"]
+    run = send(client, trip, QA["Q-001"]["user_request"])
+    wait_run(client, trip)
+    response = client.get("/api/v1/admin/diagnostics")
+    assert response.status_code == 200
+    diagnostics = response.json()
+    assert diagnostics["accounts"] == diagnostics["sessions"] == 1
+    cost = diagnostics["run_costs"][0]
+    assert cost["run_id"] == run["run_id"]
+    assert cost["estimated_rub"] == cost["final_rub"] == "0"
+    assert cost["model"] is None and cost["calls"] == 0
+    recent = diagnostics["recent_sessions"][0]
+    assert recent["session_id"] == trip
+    assert recent["run_id"] == run["run_id"]
+    assert recent["status"] == "completed"
+    assert set(recent) == {"session_id", "run_id", "status", "group_id", "updated_at", "outcome"}
+    assert email not in response.text and QA["Q-001"]["user_request"] not in response.text
 
 
 def test_recommendation_via_api_persists_result_and_checkpoint(client):
@@ -221,3 +344,81 @@ def test_q003_returns_a_conditional_plan_and_keeps_the_limit_until_increased(cli
     assert result["budget_condition"] is None
     assert result["recommended_flight_id"] == QA["Q-003"]["expected_entities"]["flight_id"]
     assert result["recommended_hotel_id"] == QA["Q-003"]["expected_entities"]["hotel_id"]
+
+
+def test_unknown_rate_stays_unknown_for_zero_tokens():
+    from agent.persistence.run_costs import _rubles
+
+    assert _rubles(0, None) is None
+    assert _rubles(0, 0) == "0"
+
+
+@pytest.mark.parametrize("missing_usage", [False, True])
+def test_cost_forecast_and_retried_generation(client, monkeypatch, missing_usage):
+    runtime = client.app.state.runtime
+    runtime.engine.extractor = gigachat.GigaChatExtractor(
+        "test", "GIGACHAT_API_PERS", "GigaChat-2-Max"
+    )
+    email, password = "metrics@example.test", "test passphrase for metrics"
+    Accounts(runtime.store).register(email, password, "Оператор", role="admin")
+    assert client.post("/api/v1/auth/login", json={"email": email, "password": password}).is_success
+    sid = create_session(client, "G-0001")["session"]["id"]
+    dispatched, release = threading.Event(), threading.Event()
+    calls = []
+
+    async def respond(request):
+        if request.url.path.endswith("/oauth"):
+            return httpx.Response(200, json={"access_token": "test-token"})
+        calls.append(request.url.path)
+        if len(calls) == 1:
+            dispatched.set()
+            assert await asyncio.to_thread(release.wait, 10)
+            if missing_usage:
+                raise httpx.ReadTimeout("timeout", request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "usage": {"prompt_tokens": 70, "completion_tokens": 30, "total_tokens": 100},
+                    "choices": [{"message": {"content": "invalid json"}}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "usage": {
+                    "prompt_tokens": 60,
+                    "completion_tokens": 40,
+                    "total_tokens": 100,
+                    "precached_prompt_tokens": 20,
+                },
+                "choices": [{"message": {"content": '{"intent":"planning","constraints":{}}'}}],
+            },
+        )
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        gigachat.httpx,
+        "AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    prompt = "Подбери поездку."
+    key = uuid.uuid4().hex
+    run = send(client, sid, prompt, key=key)
+    try:
+        assert dispatched.wait(5)
+        assert send(client, sid, prompt, key=key) == run
+        (initial,) = client.get("/api/v1/admin/diagnostics").json()["run_costs"]
+        assert initial["pending"] and initial["final_rub"] is None
+        assert float(initial["estimated_rub"]) > 0 and initial["calls"] == 1
+        assert "estimated_rub" not in client.get(f"/api/v1/sessions/{sid}").text
+    finally:
+        release.set()
+    assert wait_run(client, sid)["active_run"]["status"] == "completed"
+    (row,) = client.get("/api/v1/admin/diagnostics").json()["run_costs"]
+    assert row["estimated_rub"] == initial["estimated_rub"]
+    assert len(calls) == row["calls"] == 2
+    assert not row["pending"]
+    assert row["reported_calls"] == (1 if missing_usage else 2)
+    assert row["known_tokens"] == (100 if missing_usage else 200)
+    assert row["known_rub"] == ("0.065000" if missing_usage else "0.130000")
+    assert row["final_rub"] == (None if missing_usage else "0.130000")

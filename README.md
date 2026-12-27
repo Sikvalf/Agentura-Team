@@ -11,13 +11,60 @@
 ```sh
 git clone https://github.com/Sikvalf/Agentura-Team.git
 cd Agentura-Team
-git checkout feature/mipt-core
+git checkout feature/request-metrics
 docker compose up --build
 ```
 
 - Интерфейс: http://localhost:8080
 - OpenAPI: http://localhost:8080/docs
 - Healthcheck: http://localhost:8080/health
+- Профиль путешественника: http://localhost:8080/profile
+- Диагностика: http://localhost:8080/admin
+
+### Аккаунты и диагностика
+
+Зарегистрируйтесь на главной странице по имени, email и паролю от 15 символов.
+Укажите в профиле группу по умолчанию из учебного каталога. История поездок доступна
+после входа с другого устройства. Гостевая история остаётся в исходном браузере.
+Email используется как логин. Подтверждение адреса и восстановление пароля по почте
+в текущую версию не входят.
+
+Чтобы создать отдельный аккаунт администратора, выполните команду в терминале
+запущенного Compose-проекта. Пароль вводится интерактивно.
+
+```sh
+docker compose exec agent python -m agent.admin ops@example.org
+```
+
+Для локального backend используйте `uv run python -m agent.admin ops@example.org`.
+Войдите с этим аккаунтом на `/admin`. Панель показывает число аккаунтов и поездок,
+режимы планирования и разбора запросов, ID, статусы и исходы последних поездок.
+
+В разделе «Стоимость запросов» видны последние 30 запусков с момента включения учёта.
+При приёме сообщения сервер сохраняет прогноз для одной генерации. Вход оценивается
+по длине системного промпта, сообщения и JSON-схемы (примерно три символа на токен).
+Для выхода берётся медиана по последним 31 ответам той же модели с известным расходом, при первом
+запуске — половина лимита 650 токенов. После завершения сервер суммирует
+`usage.total_tokens` всех попыток, включая ответы с непригодным JSON.
+Для потерянного ответа или ответа без статистики панель показывает неизвестный расход
+либо нижнюю границу по известным вызовам. Локальный разбор расходует 0 токенов.
+Повторный POST с тем же ключом идемпотентности сохраняет первоначальный прогноз.
+
+Рубли для Max — справочный эквивалент по ставке 1 950 ₽ за 3 млн токенов из
+[архивного пакета](https://cdn-app.sberdevices.ru/misc/0.0.0/assets/bsm-docs/individual-tariffs-pre-01-11-26.pdf). Ставка сохраняется при создании запуска. В пределах
+[бесплатной квоты](https://developers.sber.ru/docs/ru/gigachat/tariffs/individual-tariffs)
+денежная оплата составляет 0 ₽. Для моделей без справочной ставки админка показывает
+«Ставка не задана» даже при нулевом расходе токенов.
+
+Диагностика показывает последние 30 запусков. История в БД растёт без автоматической
+очистки. При настройке срока хранения сохраняйте активные запуски и последние 31
+вызов с известным числом выходных токенов для каждой модели. Они нужны для прогноза.
+Удаляйте связанные записи `llm_calls` перед `run_costs` в одной транзакции.
+
+Аккаунты, хеши паролей, сессии входа и история хранятся в `AGENT_DB_PATH`, в Compose
+это том `agent_data`. Для публичного развёртывания используйте HTTPS,
+установите `COOKIE_SECURE=true` и задайте точный внешний `APP_ORIGIN`.
+Установите `ALLOW_GUEST_TRIPS=false`, чтобы для планирования требовался вход.
 
 Compose запускает два сервиса: `app` (React/nginx) и `agent` (FastAPI). При сборке CSV автоматически импортируются в SQLite. Состояние сессий и checkpoints хранятся в volume `agent_data`; `docker compose down` его не удаляет.
 
@@ -46,7 +93,8 @@ FastAPI использует GigaChat для извлечения условий
 расчёт стоимости выполняет Python. Действующие условия поездки хранятся в сессии.
 
 Для запуска без сетевых запросов к модели задайте `MIPT_UNDERSTANDING_MODE=baseline`.
-По умолчанию используется `GigaChat-3-Lightning`. При необходимости укажите `GIGACHAT_MODEL`.
+Для демонстрации расчёта стоимости выбрана `GigaChat-2-Max`. Кейс МФТИ допускает
+выбор модели через `GIGACHAT_MODEL`. Для локального разбора задайте `MIPT_UNDERSTANDING_MODE=baseline`.
 Docker-образ содержит публичный сертификат Минцифры из
 [официальной инструкции GigaChat](https://developers.sber.ru/docs/ru/gigachat/certificates).
 Путь к другому CA-файлу можно задать через `GIGACHAT_CA_BUNDLE_FILE`.
@@ -131,7 +179,14 @@ Runner возвращает ненулевой exit code при любом не�
 
 Нужны Python 3.12 и [uv](https://docs.astral.sh/uv/):
 
+Для запуска на хосте из корня проекта переопределите контейнерные пути из `.env`
+в текущем терминале. Для Bash используйте следующие команды.
+
 ```sh
+export MIPT_DATABASE_PATH=data/mipt/travelers.sqlite
+export MIPT_DOCUMENTS_DIR=data/mipt/documents
+export AGENT_DB_PATH=data/agent.sqlite3
+export AGENT_CHECKPOINT_PATH=data/checkpoints.sqlite3
 uv sync --locked
 python3 scripts/import_mipt_data.py
 uv run uvicorn agent.main:app --host 127.0.0.1 --port 8080
@@ -145,7 +200,8 @@ npm ci
 npm run dev
 ```
 
-Проверки:
+Для автоматических проверок используйте те же переменные в отдельном терминале.
+Для проверки через интерфейс откройте [ручные сценарии](docs/manual-tests.md).
 
 ```sh
 uv run ruff check src/agent tests/agent scripts
@@ -164,6 +220,8 @@ cd ../.. && docker compose --env-file .env.example config --quiet
 | `MIPT_DATABASE_PATH` | `/app/data/mipt/travelers.sqlite` — read-only данные кейса |
 | `MIPT_DOCUMENTS_DIR` | `/app/data/mipt/documents` — правила для RAG |
 | `COOKIE_SECURE` | `false` для localhost HTTP, `true` при HTTPS |
+| `APP_ORIGIN` | Внешний origin для проверки изменяющих запросов за прокси |
+| `ALLOW_GUEST_TRIPS` | `true` для учебного демо, `false` для обязательного входа |
 | `MAX_ACTIVE_RUNS` | 8 одновременных выполнений |
 | `RUN_TIMEOUT_SECONDS` | 180 секунд |
 | `SSE_RETENTION` | 2000 событий на сессию |

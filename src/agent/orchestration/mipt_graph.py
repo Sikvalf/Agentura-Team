@@ -15,6 +15,7 @@ from agent.domain.mipt_models import MiptDecision, Understanding
 from agent.domain.mipt_understanding import parse_user_request
 from agent.integrations.gigachat import ExtractionUnavailable, GigaChatExtractor
 from agent.observability.tracing import callbacks, flush
+from agent.persistence.run_costs import RunUsage
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +117,9 @@ class MiptAgentEngine:
             result = parse_user_request(text, group_id)
         else:
             try:
-                result = await self.extractor.extract(text, group_id)
+                result = await self.extractor.extract(
+                    text, group_id, usage=RunUsage(runtime.store, state["run_id"])
+                )
             except ExtractionUnavailable:
                 # Degrade to the deterministic parser instead of failing the request.
                 logger.warning("GigaChat unavailable, falling back to the baseline parser")

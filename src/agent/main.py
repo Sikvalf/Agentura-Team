@@ -6,9 +6,11 @@ import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import Body, FastAPI, Header, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from agent.api.accounts import accounts_router
 from agent.api.mipt_schemas import (
     CreateSessionInput,
     GroupInput,
@@ -24,6 +26,7 @@ from agent.domain.mipt_models import TripConstraints
 from agent.integrations.gigachat import GigaChatExtractor
 from agent.integrations.mipt_sqlite import GroupNotFoundError, MiptDataError
 from agent.orchestration.mipt_graph import MiptAgentEngine
+from agent.persistence.accounts import SESSION_COOKIE, Accounts
 from agent.persistence.store import Store, identifier
 
 logging.basicConfig(level=logging.INFO)
@@ -52,11 +55,13 @@ def create_app(settings=None, service=None, engine=None):
             extractor=extractor,
         )
     store = Store(settings.agent_db_path, settings.sse_retention)
+    accounts = Accounts(store)
     runtime = MiptRuntime(store, service, engine, settings)
 
     @asynccontextmanager
     async def lifespan(app):
         await store.start()
+        accounts.start()
         await engine.start()
         yield
         await runtime.close()
@@ -64,15 +69,16 @@ def create_app(settings=None, service=None, engine=None):
 
     app = FastAPI(title="Агентура — MIPT Travel Agent API", version="2.0.0", lifespan=lifespan)
     app.state.runtime = runtime
+    app.include_router(accounts_router(accounts, runtime, settings))
 
     @app.middleware("http")
     async def browser_identity(request, call_next):
-        token = request.cookies.get("travel_browser", "")
-        fresh = not re.fullmatch(r"[0-9a-f]{64}", token)
-        request.state.owner = secrets.token_hex(32) if fresh else token
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             origin = request.headers.get("origin")
-            if origin and origin.rstrip("/") != str(request.base_url).rstrip("/"):
+            allowed_origin = settings.app_origin or str(request.base_url)
+            if request.headers.get("sec-fetch-site") == "cross-site" or (
+                origin and origin.rstrip("/") != allowed_origin.rstrip("/")
+            ):
                 return JSONResponse(
                     status_code=403,
                     content={
@@ -83,17 +89,40 @@ def create_app(settings=None, service=None, engine=None):
                         }
                     },
                 )
+        token = request.cookies.get(SESSION_COOKIE, "")
+        request.state.account_token = token if re.fullmatch(r"[0-9a-f]{64}", token) else None
+        request.state.user = (
+            await run_in_threadpool(accounts.user_for, token)
+            if request.state.account_token
+            else None
+        )
+        browser_token = request.cookies.get("travel_browser", "")
+        fresh = not re.fullmatch(r"[0-9a-f]{64}", browser_token)
+        browser_owner = secrets.token_hex(32) if fresh else browser_token
+        user = request.state.user
+        request.state.owner = user["id"] if user else browser_owner
+        if request.url.path.rstrip("/") == "/api/v1/sessions" or request.url.path.startswith(
+            "/api/v1/sessions/"
+        ):
+            if user is None and (token or not settings.allow_guest_trips):
+                return JSONResponse(
+                    {"error": {"code": "AUTH_REQUIRED", "message": "Войдите в аккаунт"}},
+                    status_code=401,
+                    headers={"Cache-Control": "no-store"},
+                )
         response = await call_next(request)
-        if fresh:
+        if fresh and settings.allow_guest_trips and not user:
             response.set_cookie(
                 "travel_browser",
-                request.state.owner,
+                browser_owner,
                 httponly=True,
                 secure=settings.cookie_secure,
                 samesite="strict",
                 max_age=31536000,
             )
         response.headers["X-Content-Type-Options"] = "nosniff"
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.exception_handler(DomainError)
@@ -189,12 +218,15 @@ def create_app(settings=None, service=None, engine=None):
         body: CreateSessionInput | None = Body(default=None),
         key: str = Header(alias="Idempotency-Key", min_length=1, max_length=128),
     ):
-        data = body.model_dump() if body else {}
+        data = body.model_dump(exclude_unset=True) if body else {}
         return await perform(
             request,
             key,
             data,
-            lambda: runtime.create_session(request.state.owner, data.get("group_id")),
+            lambda: runtime.create_session(
+                request.state.owner,
+                data.get("group_id", (request.state.user or {}).get("default_group_id")),
+            ),
             201,
         )
 
@@ -324,6 +356,10 @@ def create_app(settings=None, service=None, engine=None):
         async def stream():
             position = last_event_id if last_event_id is not None else after
             while not await request.is_disconnected():
+                if request.state.account_token and not await run_in_threadpool(
+                    accounts.user_for, request.state.account_token
+                ):
+                    return
                 signal = runtime.signals.setdefault(sid, asyncio.Event())
                 signal.clear()
                 first, last = store.event_bounds(sid)

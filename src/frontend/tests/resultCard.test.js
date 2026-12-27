@@ -74,7 +74,7 @@ test('info answer exposes its actual policy sources', async () => {
   );
 });
 
-test('chat shows groups and the active request parser from metadata', async (context) => {
+test('planner selects the profile group and keeps engine diagnostics out of the user view', async (context) => {
   context.mock.method(globalThis, 'fetch', async (url) => {
     if (url === '/api/v1/meta') {
       return {
@@ -89,12 +89,21 @@ test('chat shows groups and the active request parser from metadata', async (con
     assert.equal(url, '/api/v1/sessions');
     return { ok: true, json: async () => ({ sessions: [] }) };
   });
-  await withComponent('default', {}, (text, tree) => {
-    assert.match(text, /G-0002/);
-    assert.match(text, /GigaChat/);
-    assert.match(text, /Подбери поездку/);
-    assert.ok(tree.root.findAllByType('option').some((option) => option.props.value === 'G-0002'));
-  });
+  await withComponent(
+    'TravelPlanner',
+    {
+      user: { id: 'account', role: 'traveler', display_name: 'Анна', default_group_id: 'G-0002' },
+    },
+    (text, tree) => {
+      assert.match(text, /G-0002/);
+      assert.doesNotMatch(text, /GigaChat|Администрирование/);
+      assert.match(text, /Подбери поездку/);
+      assert.equal(tree.root.findByType('select').props.value, 'G-0002');
+      assert.ok(
+        tree.root.findAllByType('option').some((option) => option.props.value === 'G-0002'),
+      );
+    },
+  );
 });
 
 test('a conditional plan is shown as requiring a budget increase', async () => {
@@ -116,4 +125,41 @@ test('a conditional plan is shown as requiring a budget increase', async () => {
       assert.match(text, /HT-301/);
     },
   );
+});
+
+test('admin distinguishes pending, complete and partial GigaChat costs', async () => {
+  const vite = await createServer({
+    server: { middlewareMode: true },
+    appType: 'custom',
+    logLevel: 'silent',
+  });
+  let tree;
+  try {
+    const { RunCosts } = await vite.ssrLoadModule('/src/Admin.jsx');
+    const row = {
+      accepted_at: '2026-01-01T00:00:00Z',
+      model: 'GigaChat-2-Max',
+      estimated_tokens: 1000,
+      estimated_rub: '0.65',
+      calls: 2,
+      reported_calls: 2,
+      known_tokens: 1200,
+    };
+    const rows = [
+      { ...row, run_id: 'a', pending: true },
+      { ...row, run_id: 'b', final_rub: '0.78' },
+      { ...row, run_id: 'c', reported_calls: 1, known_rub: '0.26' },
+      { ...row, run_id: 'd', reported_calls: 0, known_rub: '0' },
+    ];
+    await act(async () => {
+      tree = TestRenderer.create(React.createElement(RunCosts, { rows }));
+    });
+    const text = JSON.stringify(tree.toJSON());
+    for (const value of ['0,65', 'В обработке', '0,78', 'От 0,26', 'Расход неизвестен']) {
+      assert.ok(text.includes(value), value);
+    }
+  } finally {
+    if (tree) await act(async () => tree.unmount());
+    await vite.close();
+  }
 });

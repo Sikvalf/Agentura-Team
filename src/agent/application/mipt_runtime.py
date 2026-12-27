@@ -10,6 +10,7 @@ import logging
 from contextvars import ContextVar
 
 from agent.domain import DomainError
+from agent.persistence.run_costs import accept_run
 from agent.persistence.store import identifier, timestamp
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,9 @@ class MiptRuntime:
                 self.save_receipt(db, self.public(snapshot), 201)
         return self.public(snapshot)
 
-    async def edit(self, sid, change, run_id=None, events=(), receipt=None, receipt_status=200):
+    async def edit(
+        self, sid, change, run_id=None, events=(), receipt=None, receipt_status=200, on_write=None
+    ):
         async with self.store.lock:
             with self.store.connect() as db:
                 snapshot = self.store.read(db, sid)
@@ -108,6 +111,8 @@ class MiptRuntime:
                     raise asyncio.CancelledError("Выполнение заменено")
                 change(snapshot)
                 self.store.write(db, snapshot, events)
+                if on_write is not None:
+                    on_write(db)
                 if receipt is not None:
                     self.save_receipt(
                         db,
@@ -222,12 +227,25 @@ class MiptRuntime:
                 if snapshot["session"]["title"] == "Новая поездка":
                     snapshot["session"]["title"] = text[:80]
 
+        def save_forecast(db):
+            extractor = getattr(self.engine, "extractor", None)
+            accept_run(
+                db,
+                run_id,
+                sid,
+                timestamp(),
+                extractor.model if extractor else None,
+                extractor.estimate_input_tokens(text) if extractor else 0,
+                extractor.max_output_tokens if extractor else 0,
+            )
+
         await self.edit(
             sid,
             change,
             events=[("run.updated", run)],
             receipt={"message_id": user_id, "run_id": run_id, "status": "queued"},
             receipt_status=202,
+            on_write=save_forecast,
         )
         self.cancel_task(sid)
         self.tasks[sid] = asyncio.create_task(self.execute(sid, run_id, text, user_id))

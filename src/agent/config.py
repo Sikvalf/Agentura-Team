@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     mipt_database_path: str = "data/mipt/travelers.sqlite"
     mipt_documents_dir: str = "data/mipt/documents"
     cookie_secure: bool = False
+    app_origin: str | None = None
+    allow_guest_trips: bool = True
     max_active_runs: int = 8
     run_timeout_seconds: int = 180
     sse_retention: int = 2000
@@ -21,5 +23,5 @@ class Settings(BaseSettings):
     gigachat_scope: Literal["GIGACHAT_API_PERS", "GIGACHAT_API_B2B", "GIGACHAT_API_CORP"] = (
         "GIGACHAT_API_PERS"
     )
-    gigachat_model: str = "GigaChat-3-Lightning"
+    gigachat_model: str = "GigaChat-2-Max"
     gigachat_ca_bundle_file: Path | None = None
