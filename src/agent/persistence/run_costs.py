@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from decimal import Decimal
 from statistics import median
 from typing import TYPE_CHECKING
@@ -61,7 +62,7 @@ class RunUsage:
 
     def begin_call(self) -> int:
         # Persist before dispatch. Cancellation, timeout or restart leaves an unknown usage.
-        with self.store.connect() as db:
+        with closing(self.store.connect()) as db, db:
             return db.execute("INSERT INTO llm_calls(run_id) VALUES (?)", (self.run_id,)).lastrowid
 
     def record(self, call_id: int, usage: dict) -> None:
@@ -74,7 +75,7 @@ class RunUsage:
         )
         if total is None and prompt is not None and completion is not None:
             total = prompt + completion
-        with self.store.connect() as db:
+        with closing(self.store.connect()) as db, db:
             db.execute(
                 """UPDATE llm_calls SET prompt_tokens=?, completion_tokens=?, total_tokens=?
                    WHERE id=? AND run_id=?""",
@@ -83,9 +84,11 @@ class RunUsage:
 
 
 def _rubles(tokens, rate):
+    if rate is None:
+        return None
     if tokens == 0:
         return "0"
-    return str(Decimal(tokens * rate).scaleb(-6)) if rate is not None else None
+    return str(Decimal(tokens * rate).scaleb(-6))
 
 
 def recent_costs(db):

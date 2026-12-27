@@ -11,7 +11,7 @@
 ```sh
 git clone https://github.com/Sikvalf/Agentura-Team.git
 cd Agentura-Team
-git checkout feature/mipt-core
+git checkout feature/request-metrics
 docker compose up --build
 ```
 
@@ -53,7 +53,13 @@ docker compose exec agent python -m agent.admin ops@example.org
 Рубли для Max — справочный эквивалент по ставке 1 950 ₽ за 3 млн токенов из
 [архивного пакета](https://cdn-app.sberdevices.ru/misc/0.0.0/assets/bsm-docs/individual-tariffs-pre-01-11-26.pdf). Ставка сохраняется при создании запуска. В пределах
 [бесплатной квоты](https://developers.sber.ru/docs/ru/gigachat/tariffs/individual-tariffs)
-денежная оплата составляет 0 ₽. Для других моделей без справочной ставки доступны токены.
+денежная оплата составляет 0 ₽. Для моделей без справочной ставки админка показывает
+«Ставка не задана» даже при нулевом расходе токенов.
+
+Диагностика показывает последние 30 запусков. История в БД растёт без автоматической
+очистки. При настройке срока хранения сохраняйте активные запуски и последние 31
+вызов с известным числом выходных токенов для каждой модели. Они нужны для прогноза.
+Удаляйте связанные записи `llm_calls` перед `run_costs` в одной транзакции.
 
 Аккаунты, хеши паролей, сессии входа и история хранятся в `AGENT_DB_PATH`, в Compose
 это том `agent_data`. Для публичного развёртывания используйте HTTPS,
@@ -87,7 +93,8 @@ FastAPI использует GigaChat для извлечения условий
 расчёт стоимости выполняет Python. Действующие условия поездки хранятся в сессии.
 
 Для запуска без сетевых запросов к модели задайте `MIPT_UNDERSTANDING_MODE=baseline`.
-По умолчанию используется `GigaChat-2-Max`. При необходимости укажите `GIGACHAT_MODEL`.
+Для демонстрации расчёта стоимости выбрана `GigaChat-2-Max`. Кейс МФТИ допускает
+выбор модели через `GIGACHAT_MODEL`. Для локального разбора задайте `MIPT_UNDERSTANDING_MODE=baseline`.
 Docker-образ содержит публичный сертификат Минцифры из
 [официальной инструкции GigaChat](https://developers.sber.ru/docs/ru/gigachat/certificates).
 Путь к другому CA-файлу можно задать через `GIGACHAT_CA_BUNDLE_FILE`.
@@ -172,7 +179,14 @@ Runner возвращает ненулевой exit code при любом не�
 
 Нужны Python 3.12 и [uv](https://docs.astral.sh/uv/):
 
+Для запуска на хосте из корня проекта переопределите контейнерные пути из `.env`
+в текущем терминале. Для Bash используйте следующие команды.
+
 ```sh
+export MIPT_DATABASE_PATH=data/mipt/travelers.sqlite
+export MIPT_DOCUMENTS_DIR=data/mipt/documents
+export AGENT_DB_PATH=data/agent.sqlite3
+export AGENT_CHECKPOINT_PATH=data/checkpoints.sqlite3
 uv sync --locked
 python3 scripts/import_mipt_data.py
 uv run uvicorn agent.main:app --host 127.0.0.1 --port 8080
@@ -186,7 +200,8 @@ npm ci
 npm run dev
 ```
 
-Проверки:
+Для автоматических проверок используйте те же переменные в отдельном терминале.
+Для проверки через интерфейс откройте [ручные сценарии](docs/manual-tests.md).
 
 ```sh
 uv run ruff check src/agent tests/agent scripts

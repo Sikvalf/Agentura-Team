@@ -346,6 +346,13 @@ def test_q003_returns_a_conditional_plan_and_keeps_the_limit_until_increased(cli
     assert result["recommended_hotel_id"] == QA["Q-003"]["expected_entities"]["hotel_id"]
 
 
+def test_unknown_rate_stays_unknown_for_zero_tokens():
+    from agent.persistence.run_costs import _rubles
+
+    assert _rubles(0, None) is None
+    assert _rubles(0, 0) == "0"
+
+
 @pytest.mark.parametrize("missing_usage", [False, True])
 def test_cost_forecast_and_retried_generation(client, monkeypatch, missing_usage):
     runtime = client.app.state.runtime
