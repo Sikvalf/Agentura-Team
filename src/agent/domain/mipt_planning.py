@@ -33,6 +33,8 @@ class MiptPlanner:
         group_id: str,
         overrides: TripConstraints | None = None,
         budget_delta_rub: int | None = None,
+        *,
+        prefer_cheapest: bool = False,
     ) -> TripResult:
         overrides = overrides or TripConstraints()
         context = self.repository.get_group_context(group_id)
@@ -218,6 +220,25 @@ class MiptPlanner:
             "hotels": [item[2]["hotel_id"] for item in valid_hotels[1:3]],
         }
         if not valid_flights or not valid_hotels:
+            if direct_only and flights and all(flight["stops"] for flight in flights):
+                reason = (
+                    "В каталоге по этому маршруту нет прямых рейсов. Увеличение бюджета не поможет."
+                )
+                if overrides.reject_if_impossible:
+                    reason += " Подходящего решения без нарушения условий нет."
+                elif _contains(group["group_comment"], "только прям"):
+                    reason += " В профиле группы указаны только прямые рейсы."
+                else:
+                    reason += " Если готовы лететь с пересадкой, напишите «Пересадки допустимы»."
+                return TripResult(
+                    outcome_type="rejection" if overrides.reject_if_impossible else "clarification",
+                    group_id=group_id,
+                    destination=destination,
+                    **trip_details,
+                    decision_rationale=reason,
+                    issues=["NO_VALID_OPTION", "NO_DIRECT_FLIGHT"],
+                    alternatives=[alternatives],
+                )
             return self._impossible(
                 group_id,
                 destination,
@@ -249,6 +270,8 @@ class MiptPlanner:
             )
         )
         affordable = [item for item in combinations if item["total"] <= budget]
+        if prefer_cheapest:
+            affordable.sort(key=lambda item: item["total"])
         selected = affordable[0] if affordable else combinations[0]
         valid_hotel_ids = {item[2]["hotel_id"] for item in valid_hotels}
         tour_candidates = [
@@ -279,6 +302,13 @@ class MiptPlanner:
             ),
             None,
         )
+        if (
+            prefer_cheapest
+            and selected_tour
+            and not overrides.package_requested
+            and selected_tour["total_price_rub"] > selected["total"]
+        ):
+            selected_tour = None
         # An explicitly requested tour can be identified for existing visa escalation.
         # It still needs manual verification and is never presented as an approved package.
         unverified_tour = (

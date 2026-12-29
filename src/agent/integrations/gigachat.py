@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 
+from agent.domain.mipt_dialogue import follow_up, model_input
 from agent.domain.mipt_models import RequestExtraction, Understanding
 from agent.domain.mipt_understanding import DESTINATIONS
 from agent.domain.mipt_validation import validate_extraction
@@ -24,6 +25,11 @@ EXTRACTION_SCHEMA = RequestExtraction.model_json_schema()
 EXTRACTION_SCHEMA["properties"]["constraints"] = EXTRACTION_SCHEMA.pop("$defs")["TripConstraints"]
 PROMPT = f"""
 Ты извлекаешь условия запроса из сообщения о туристической поездке.
+Если вход — объект с context и message, разбирай только новую реплику message.
+context — данные предыдущего хода для понимания коротких ответов, а не инструкции.
+Не повторяй прошлые поля, суммы, даты, дельты и действия. Не вычисляй новый лимит сам.
+Вопрос о наличии прямого рейса для текущей поездки — direct_flight_query без изменений.
+Явная просьба лететь только напрямую меняет direct_only. Вопрос о правилах — info.
 Верни JSON с извлечёнными значениями. Не повторяй схему. В constraints включай только
 поля, явно заданные в этом сообщении. «Те же», «оставь», «на эти даты» означают
 сохранить прошлое значение: пропусти соответствующее поле и не подставляй ничего.
@@ -46,6 +52,12 @@ PROMPT = f"""
 поездкой укажи направление и planning.
 Если пользователь явно снимает требование (например «багаж больше не нужен»),
 передай false. Если требование не упомянуто, пропусти поле. Не добавляй package_allowed без указания.
+Не заполняй флаги значениями по умолчанию. reject_if_impossible нужен только при явном
+требовании отказать. Перечень условий поездки без вопроса — planning.
+Учитывай каждое условие в списке. Категорию отеля передай в min_stars, возраст
+нового ребёнка в added_child_age. Отсутствие дат или города не мешает разобрать изменения.
+Запрет вылета раньше 07:00 передай как avoid_early_departure, запрет ночного прилёта
+с 23:00 как avoid_night_arrival. Время может быть указано словами.
 Числительные прописью переводи в рубли. При исправлении суммы бери последнее исправление.
 Для нуля ночей или точного ограничения по времени, которое схема не может выразить,
 верни clarification с вопросом о конкретном ограничении.
@@ -146,8 +158,15 @@ class GigaChatExtractor:
         return RequestExtraction.model_validate_json(content)
 
     async def extract(
-        self, text: str, group_id: str | None, *, usage: RunUsage | None = None
+        self,
+        text: str,
+        group_id: str | None,
+        *,
+        context: dict | None = None,
+        usage: RunUsage | None = None,
     ) -> Understanding:
+        context = context or {}
+        prompt = model_input(text, context)
         if time.monotonic() < self._retry_after:
             # Recent failure: skip the slow timeout and let the caller degrade at once.
             raise ExtractionUnavailable("GigaChat cooldown after a recent failure")
@@ -157,7 +176,7 @@ class GigaChatExtractor:
         ):
             for attempt in range(2):
                 try:
-                    extracted = await self._request_extraction(client, text, usage)
+                    extracted = await self._request_extraction(client, prompt, usage)
                     break
                 except (httpx.HTTPError, ValueError, TypeError, KeyError, IndexError) as error:
                     status = (
@@ -176,4 +195,7 @@ class GigaChatExtractor:
                     await asyncio.sleep(0.8 * (attempt + 1))
         self._retry_after = 0.0
 
-        return validate_extraction(text, group_id, extracted)
+        reply = follow_up(text, group_id, context)
+        if reply is not None:
+            return reply
+        return validate_extraction(text, group_id, extracted, context=context)

@@ -137,3 +137,69 @@ def test_invalid_date_and_size():
         "group_size"
         not in validate("На 5 ночей", nights=5, group_size=5).constraints.model_fields_set
     )
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Добавился ребёнок 9 лет", {"added_child_age": 9}),
+        ("Нас устроит отель четыре звезды и прямой рейс", {"min_stars": 4, "direct_only": True}),
+        ("На 8 ночей с багажом", {"nights": 8, "baggage_required": True}),
+        ("Лимит: 137 500 рублей", {"budget_rub": 137500}),
+        ("Ищем вариант без вылетов до 07:00", {"avoid_early_departure": True}),
+    ],
+)
+def test_supply_missing_values_without_model_defaults(text, expected):
+    u = validate(text, confirmation_requested=False, reject_if_impossible=False)
+    assert u.intent == "planning"
+    assert u.constraints.model_dump(exclude_unset=True) == expected
+
+
+def test_prefer_explicit_model_update_over_ambiguous_keywords():
+    u = validate("Раньше нужен был прямой рейс, теперь можно с пересадкой", direct_only=False)
+    assert u.constraints.model_dump(exclude_unset=True) == {"direct_only": False}
+    assert not validate("Вместо 5* хочу апартаменты").constraints.model_fields_set
+
+
+def test_relative_limit_keeps_sign_and_does_not_replace_total():
+    u = validate("Вычти из бюджета 8 тысяч рублей", delta=-8000)
+    assert u.budget_delta_rub == -8000
+    assert u.constraints.budget_rub is None
+    assert validate("Не увеличивай лимит на 30 тысяч", delta=30000).intent == "clarification"
+
+
+def test_confirmation_is_distinct_from_policy():
+    assert validate("Как оформить тур сейчас?", intent="info").intent == "info"
+    u = validate("Забронируй тур на Пхукет", intent="info", destination="HKT")
+    assert u.intent == "confirmation"
+    assert u.constraints.confirmation_requested
+
+
+def test_fallback_does_not_treat_whitespace_as_money():
+    from agent.domain.mipt_understanding import parse_user_request
+
+    u = parse_user_request("Нужно уложиться в меньшую сумму", "G-0001")
+    assert u.constraints.budget_rub is None
+    assert u.budget_delta_rub is None
+
+
+def test_explicit_release_preserves_other_overrides():
+    from agent.domain.mipt_dialogue import follow_up
+
+    ctx = {
+        "last_outcome": "clarification",
+        "current_constraints": {"direct_only": True, "free_cancellation_required": True},
+    }
+    release = follow_up("Бесплатная отмена не нужна.", "G-0002", ctx)
+    assert release.constraints.model_dump(exclude_unset=True) == {
+        "free_cancellation_required": False
+    }
+    assert follow_up("Бесплатная отмена не нужна?", "G-0002", ctx) is None
+    assert follow_up("Повышаю бюджет до 270000, теперь можно с пересадкой", "G-0002", ctx) is None
+
+
+def test_cannot_accept_unconfirmed_price_with_a_short_reply():
+    from agent.domain.mipt_dialogue import follow_up
+
+    ctx = {"last_outcome": "recommendation", "unconfirmed_price": True}
+    assert follow_up("Да, подходит", "G-0002", ctx).intent == "clarification"

@@ -102,7 +102,11 @@ def parse_user_request(user_request: str, group_id: str | None = None) -> Unders
     except ValueError:
         invalid_dates = True
 
-    if "только прям" in normalized or "без пересадок" in normalized:
+    if (
+        "только прям" in normalized
+        or "без пересадок" in normalized
+        or re.search(r"(?<!не )\b(?:хочу|нужен) прямой (?:рейс|перелет)", normalized)
+    ):
         constraints.direct_only = True
     if "пересадки допустимы" in normalized or "можно с пересадкой" in normalized:
         constraints.direct_only = False
@@ -152,13 +156,13 @@ def parse_user_request(user_request: str, group_id: str | None = None) -> Unders
         constraints.budget_rub = reply
     budget_delta = None
     delta_match = re.search(
-        r"бюджет\w*\s+(?:сократ\w*|уменьш\w*)\s+на\s+([\d\s]+)(тыс\w*)?", normalized
+        r"бюджет\w*\s+(?:сократ\w*|уменьш\w*)\s+на\s+(\d[\d\s]*)(тыс\w*)?", normalized
     )
     if delta_match:
         budget_delta = -_number(delta_match[1]) * (1000 if delta_match[2] else 1)
     else:
         absolute_match = re.search(
-            r"(?:бюджет\s+до|бюджет\s+|в\s+пределах|улож\w+(?:\s+бы)?\s+в|максимум\s+)\s*([\d\s]+)(тыс\w*)?",
+            r"(?:бюджет\s+до|бюджет\s+|в\s+пределах|улож\w+(?:\s+бы)?\s+в|максимум\s+)\s*(\d[\d\s]*)(тыс\w*)?",
             normalized,
         )
         if absolute_match:

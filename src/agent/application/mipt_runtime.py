@@ -10,6 +10,7 @@ import logging
 from contextvars import ContextVar
 
 from agent.domain import DomainError
+from agent.domain.mipt_dialogue import dialogue_context, model_input
 from agent.persistence.run_costs import accept_run
 from agent.persistence.store import identifier, timestamp
 
@@ -200,6 +201,8 @@ class MiptRuntime:
             "text": text,
         }
 
+        context = {}
+
         def change(snapshot):
             previous = snapshot.get("active_run")
             if previous and previous["status"] in ("queued", "running"):
@@ -213,6 +216,7 @@ class MiptRuntime:
                 snapshot["group_id"] = group_id
                 snapshot["result"] = None
                 snapshot.pop("trip_constraints", None)
+            context.update(dialogue_context(snapshot))
             snapshot["active_run"] = run
             if not message_id:
                 snapshot["messages"].append(
@@ -235,7 +239,7 @@ class MiptRuntime:
                 sid,
                 timestamp(),
                 extractor.model if extractor else None,
-                extractor.estimate_input_tokens(text) if extractor else 0,
+                extractor.estimate_input_tokens(model_input(text, context)) if extractor else 0,
                 extractor.max_output_tokens if extractor else 0,
             )
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+from agent.domain.mipt_dialogue import follow_up
 from agent.domain.mipt_models import InfoResult, TripConstraints, TripResult, Understanding
 from agent.domain.mipt_planning import MiptPlanner
 from agent.domain.mipt_rag import TravelRulesRAG
@@ -56,7 +57,10 @@ class MiptTravelService:
         return self.repository.capabilities()
 
     def handle(self, user_request: str, group_id: str | None = None) -> TripResult | InfoResult:
-        result, _ = self.execute(user_request, parse_user_request(user_request, group_id))
+        request = follow_up(user_request, group_id, {}) or parse_user_request(
+            user_request, group_id
+        )
+        result, _ = self.execute(user_request, request)
         return result
 
     def execute(
@@ -68,6 +72,10 @@ class MiptTravelService:
         group_id = understanding.group_id
         if understanding.intent == "info":
             return self.rules.answer(user_request), None
+        if understanding.intent == "keep_offer":
+            return InfoResult(
+                answer="Оставляем предложенный вариант. Бронирование не выполнялось."
+            ), None
         if understanding.intent == "clarification" or not group_id:
             issue = "REQUEST_REQUIRES_CLARIFICATION" if group_id else "MISSING_TRIP_CONTEXT"
             if understanding.provider_unavailable:
@@ -76,10 +84,25 @@ class MiptTravelService:
                 outcome_type="clarification",
                 group_id=group_id,
                 decision_rationale=" ".join(understanding.questions)
-                or "Уточните группу, направление, даты и состав путешественников.",
+                or (
+                    "Выберите группу путешественников."
+                    if not group_id
+                    else "Уточните условия поездки."
+                ),
                 issues=[issue],
             ), None
         try:
+            if understanding.intent == "direct_flight_query":
+                # Check the current itinerary without persisting the hypothetical requirement.
+                probe = _merge_trip(previous, {"direct_only": True}, False)
+                result = self.planner.plan(group_id, TripConstraints.model_validate(probe))
+                if "NO_DIRECT_FLIGHT" in result.issues:
+                    return InfoResult(
+                        answer="Нет, в каталоге по этому маршруту все рейсы с пересадкой. Увеличение бюджета не поможет."
+                    ), None
+                if result.outcome_type == "recommendation" and result.recommended_flight_id:
+                    result.decision_rationale = "Есть прямой рейс. " + result.decision_rationale
+                return result, None
             changes = understanding.constraints.model_dump(exclude_unset=True)
             effective = _merge_trip(previous, changes, profile_reply(user_request))
             budget_delta = (
@@ -98,7 +121,12 @@ class MiptTravelService:
                         issues=["INVALID_DATES_OR_BUDGET"],
                     ), None
             constraints = TripConstraints.model_validate(effective)
-            result = self.planner.plan(group_id, constraints, budget_delta_rub=budget_delta)
+            result = self.planner.plan(
+                group_id,
+                constraints,
+                budget_delta_rub=budget_delta,
+                prefer_cheapest=understanding.intent == "cheaper",
+            )
             if "INVALID_DATES_OR_BUDGET" in result.issues:
                 # Reject the entire update. An already corrupt legacy interval must not persist.
                 if (

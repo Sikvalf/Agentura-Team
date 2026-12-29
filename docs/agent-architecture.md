@@ -23,6 +23,7 @@ React → nginx → FastAPI → MiptRuntime → LangGraph
 | `domain/mipt_models.py` | Constraints, Understanding, Decision, TripResult, InfoResult |
 | `domain/mipt_understanding.py` | Детерминированный baseline parser |
 | `domain/mipt_validation.py` | Проверка ответа GigaChat по тексту до обновления сессии |
+| `domain/mipt_dialogue.py` | Контекст последнего завершённого хода и короткие ответы на уточнения |
 | `domain/mipt_planning.py` | Hard filters, soft ranking, бюджет, туры, escalation |
 | `domain/mipt_rag.py` | Нумерованные правила и extractive ответы с источниками |
 | `integrations/mipt_sqlite.py` | Параметризованный read-only доступ |
@@ -56,6 +57,12 @@ React → nginx → FastAPI → MiptRuntime → LangGraph
 изменениями. Сервис объединяет их с состоянием поездки, а runtime сохраняет итоговые
 условия вместе с результатом под текущим run. При смене группы ранее введённые условия сбрасываются.
 Выбор ID и расчёт стоимости выполняет planner.
+
+Контекст строится из снимка текущей сессии. При смене группы очищаются результат и
+условия, поэтому предыдущая переписка не попадает в новый запрос. GigaChat получает
+контекст как данные пользовательского сообщения. Для прогноза стоимости используется
+тот же формат. Проверка наличия прямого рейса запускает planner с временным
+ограничением и не меняет сохранённые условия. Общие вопросы о правилах идут в RAG.
 
 ## Развёртывание
 

@@ -457,3 +457,80 @@ def test_reversed_dates_do_not_poison_next_turn(client):
     assert "бюджет" not in result["decision_rationale"]
     send(client, sid, "140000")
     assert wait_run(client, sid)["result"]["outcome_type"] == "recommendation"
+
+
+def test_catalog_followups_keep_the_trip_separate_from_questions(client):
+    sid = create_session(client, "G-0001")["session"]["id"]
+    runtime = client.app.state.runtime
+
+    def ask(text):
+        send(client, sid, text)
+        return wait_run(client, sid)["result"]
+
+    assert ask("В Стамбул на 5 ночей, бюджет 180000")["outcome_type"] == "recommendation"
+    original = runtime.snapshot(sid)["trip_constraints"]
+    for text in ("Прямой есть?", "А без пересадок?"):
+        assert "все рейсы с пересадкой" in ask(text)["answer"]
+        assert runtime.snapshot(sid)["trip_constraints"] == original
+    blocked = ask("Хочу прямой перелет, бюджет 300000")
+    assert "NO_DIRECT_FLIGHT" in blocked["issues"]
+    assert "Увеличение бюджета не поможет" in blocked["decision_rationale"]
+    assert "Какой новый бюджет" in ask("Бюджет")["decision_rationale"]
+    assert ask("Изменить бюджет на 310000 рублей")["budget_rub"] == 310000
+    assert "NO_DIRECT_FLIGHT" in ask("310000")["issues"]
+    result = ask("Пересадки допустимы.")
+    assert result["outcome_type"] == "recommendation"
+    lower = ask("А подешевле?")
+    assert lower["estimated_total_price_rub"] <= result["estimated_total_price_rub"]
+    assert "Бронирование не выполнялось" in ask("Да, подходит")["answer"]
+
+
+def test_context_passed_to_gigachat_is_scoped_to_the_group(client, monkeypatch):
+    runtime = client.app.state.runtime
+    extractor = gigachat.GigaChatExtractor("test", "GIGACHAT_API_PERS", "test-model")
+    runtime.engine.extractor = extractor
+    inputs = []
+
+    async def request(client, text, usage):
+        inputs.append(text)
+        if len(inputs) == 1:
+            return gigachat.RequestExtraction(intent="planning", constraints={"budget_rub": 210000})
+        if len(inputs) == 2:
+            return gigachat.RequestExtraction(
+                intent="replanning",
+                constraints={"budget_rub": 210000, "baggage_required": True},
+                budget_delta_rub=-10000,
+            )
+        return gigachat.RequestExtraction(intent="info")
+
+    monkeypatch.setattr(extractor, "_request_extraction", request)
+    sid = create_session(client, "G-0002")["session"]["id"]
+    send(client, sid, "Бюджет 210000 рублей")
+    previous = wait_run(client, sid)["result"]
+    send(client, sid, "Уменьши бюджет на 10 тысяч")
+    assert wait_run(client, sid)["result"]["budget_rub"] == 200000
+    assert runtime.snapshot(sid)["trip_constraints"] == {"budget_rub": 200000}
+    envelope = json.loads(inputs[1])
+    assert envelope["message"] == "Уменьши бюджет на 10 тысяч"
+    ctx = envelope["context"]
+    assert ctx["current_constraints"] == {"budget_rub": 210000}
+    assert ctx["last_outcome"] == previous["outcome_type"]
+    assert ctx["last_agent_message"] == previous["decision_rationale"]
+    assert ctx["last_user_message"] == inputs[0]
+    send(client, sid, "Что считается ночным прилётом?", group_id="G-0001")
+    assert wait_run(client, sid)["result"]["outcome_type"] == "info"
+    assert inputs[2] == "Что считается ночным прилётом?"
+
+
+def test_direct_offer_query_is_read_only_even_when_available(client):
+    sid = create_session(client, "G-0002")["session"]["id"]
+    runtime = client.app.state.runtime
+    send(client, sid, "Бюджет до 240000 рублей")
+    wait_run(client, sid)
+    before = runtime.snapshot(sid)["trip_constraints"]
+    send(client, sid, "Есть ли прямые рейсы?")
+    direct = wait_run(client, sid)["result"]
+    assert direct["recommended_flight_id"] == "FL-205"
+    assert runtime.snapshot(sid)["trip_constraints"] == before
+    send(client, sid, "А если увеличить на 20 тысяч?")
+    assert wait_run(client, sid)["result"]["budget_rub"] == 260000

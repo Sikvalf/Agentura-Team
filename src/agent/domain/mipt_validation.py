@@ -15,9 +15,13 @@ from .mipt_understanding import (
 _AMOUNT = re.compile(
     r"(?<![\w:./-])(\d{1,3}(?: \d{3})+|\d+)(?!\d|[.,:/-]\d)\s*(тыс\w*|руб\w*|₽|к\b)?"
 )
-_LIMIT = re.compile(r"(?:бюджет\w*|до|максимум|улож\w+ в|в пределах|не дороже|не более|за)\s*$")
+_LIMIT = re.compile(
+    r"\b(?:(?:бюджет|лимит|потолок)\w*(?: теперь)?|до|максимум|улож\w+ в|в пределах|не дороже|не более|за"
+    r"|рассчитыва\w+ на|(?:у нас|у меня|на (?:\w+ ){0,3}\w+) есть)\s*[:—]?\s*$"
+)
 _CHANGE = re.compile(
-    r"\b(сократ|уменьш|скин|минус|увелич|прибав|добав|подним|накин|плюс)\w*(?: бюджет\w*)?(?: на)?\s*$"
+    r"\b(сократ|уменьш|скин|сниз|отним|вычт|минус|увелич|прибав|добав|подним|накин|плюс)\w*"
+    r"(?: (?:из |к )?(?:бюджет|лимит)\w*)?(?: еще)?(?: на)?\s*$"
 )
 _NUMBERS = {
     word: start + index * step
@@ -82,9 +86,17 @@ def _validate_money(text: str, result: Understanding) -> str | None:
     value, prefix = evidence[-1]
     change = _CHANGE.search(prefix)
     if change:
-        sign = -1 if change[1] in {"сократ", "уменьш", "скин", "минус"} else 1
-        if delta != sign * value or amount is not None:
+        sign = (
+            -1 if change[1] in {"сократ", "уменьш", "скин", "сниз", "отним", "вычт", "минус"} else 1
+        )
+        if (
+            delta not in (None, sign * value)
+            or amount is not None
+            or prefix[: change.start()].endswith("не ")
+            or (not re.search(r"\b(?:бюджет|лимит)", text) and delta is None)
+        ):
             return "На сколько рублей изменить бюджет и в какую сторону?"
+        result.budget_delta_rub = sign * value
     elif len(evidence) > 1 and amount != value:
         return "Подтвердите исправленную сумму бюджета."
     elif amount == value or _LIMIT.search(prefix):
@@ -98,7 +110,7 @@ def _validate_money(text: str, result: Understanding) -> str | None:
 
 # Only enforce unambiguous hard requirements. Do not infer preferences from topic words.
 _MANDATORY = {
-    "direct_only": r"(?<!не )\b(?:только прям|без пересадок|нужен прямой)",
+    "direct_only": r"(?<!не )\b(?:только прям|без пересадок|нужен прямой|хочу прямой (?:рейс|перелет))",
     "baggage_required": r"багаж обязател|(?<!не )обязательно с багажом",
     "breakfast_required": r"не предлагай [^.!?]*без завтрака|завтрак обязател",
     "avoid_early_departure": r"без раннего вылета|ранний вылет не подходит",
@@ -108,14 +120,51 @@ _MANDATORY = {
 
 _TOPICS = {
     "direct_only": r"прям|пересад|стыков",
-    "baggage_required": r"багаж|чемодан|кладь",
+    "baggage_required": r"багаж|чемодан|кладь|сумк",
+    "min_stars": r"звезд|\*|категори",
+    "added_child_age": r"ребен|сын|доч|дет|лет|год",
     "breakfast_required": r"завтрак|питани",
     "free_cancellation_required": r"отмен|возврат",
     "avoid_early_departure": r"ранн|вылет|утр",
     "avoid_night_arrival": r"ноч|прилет",
     "package_allowed": r"\bтур(?:а|ы|ом)?\b|пакет",
     "package_requested": r"\bтур(?:а|ы|ом)?\b|пакет",
+    "confirmation_requested": r"подтверд|оформ|брониров",
+    "reject_if_impossible": r"откаж|отказ|не предлагай|отклони|без превышения",
 }
+
+_STARS = re.compile(r"(?<!не )\b(?:([1-5])\s*\*|([1-5]|одна|две|три|четыре|пять)\s+звезд\w*)")
+_ADDED_CHILD = re.compile(r"\bребен(?:ок|ка)\s+(\d{1,2})\s+(?:лет|года?|годик\w*)\b")
+_TOUR_ACTION = re.compile(r"(?<!не )\b(?:оформить|оформи|забронируй|подтверди) (?:пакетный )?тур\b")
+
+
+def _supplement(text: str, patch: dict) -> str | None:
+    """Fill omitted values only where the message supplies direct evidence."""
+    child = _ADDED_CHILD.search(text)
+    if child and re.search(r"(?<!не )\b(?:добав|присоедин)", text):
+        age = int(child[1])
+        if age >= 18 or patch.get("added_child_age", age) != age:
+            return "Уточните возраст ребёнка, который присоединится к поездке."
+        patch.setdefault("added_child_age", age)
+    stars = list(_STARS.finditer(text))
+    if len(stars) == 1 and not re.search(
+        r"\b(?:не (?:нуж|хоч|обязательн|выше|более)|или\b|кроме\b|желательно\b|вместо\b)", text
+    ):
+        value = stars[0][1] or stars[0][2]
+        minimum = int(value) if value.isdigit() else _NUMBERS[value]
+        if patch.get("min_stars", minimum) < minimum:
+            return "Подтвердите требование к категории отеля в звёздах."
+        patch.setdefault("min_stars", minimum)
+    if not re.search(r"\b(?:не|или|кроме|желательно|возможно|забудь|снимаю|вместо|отмени)\b", text):
+        for field, pattern in {
+            "direct_only": r"\bпрямой (?:перелет|рейс)|только напрямую",
+            "free_cancellation_required": r"\bс бесплатной отменой",
+            "breakfast_required": r"\bнужен завтрак|обязательно с завтраком",
+            "baggage_required": r"\bс багажом|нужен (?:включенный )?багаж",
+        }.items():
+            if re.search(pattern, text):
+                patch.setdefault(field, True)
+    return None
 
 
 def _validate_destination(result: Understanding, text: str) -> str | None:
@@ -150,7 +199,7 @@ def _validate_destination(result: Understanding, text: str) -> str | None:
 
 
 def validate_extraction(
-    text: str, group_id: str | None, extracted: RequestExtraction
+    text: str, group_id: str | None, extracted: RequestExtraction, *, context: dict | None = None
 ) -> Understanding:
     text = " ".join(text.casefold().replace("ё", "е").split())
 
@@ -172,6 +221,24 @@ def validate_extraction(
     if size == 0:
         return clarify("Сколько человек едет? Укажите хотя бы одного участника.")
     intent = extracted.intent
+    if intent == "direct_flight_query":
+        if not group_id:
+            return clarify("Выберите группу для проверки рейсов.")
+        if re.search(r"\b(?:только|хочу|нужен|подбери|требуется)\b", text):
+            intent = "replanning"
+        elif re.search(r"прям|пересад|стыков", text):
+            if (
+                start
+                or end
+                or size
+                or _money_evidence(text)
+                or extracted.constraints.destination
+                or any(re.search(pattern, text) for pattern in DESTINATIONS.values())
+            ):
+                return clarify("Проверить прямой рейс для текущей поездки или изменить её условия?")
+            return Understanding(intent=intent, group_id=group_id)
+        else:
+            return clarify("Что вы хотите уточнить по поездке?")
     if (
         group_id
         and intent == "clarification"
@@ -185,19 +252,31 @@ def validate_extraction(
         return Understanding(
             intent="replanning", group_id=group_id, constraints={"direct_only": False}
         )
+    if (
+        group_id
+        and _TOUR_ACTION.search(text)
+        and (re.search(r"\b(?:оформи|забронируй|подтверди|сразу|сейчас|без проверки)\b", text))
+        and not re.search(r"\b(?:как|где|почему|правила)\b", text)
+    ):
+        intent = "confirmation"
     if intent == "info":
         if not re.search(
-            r"\b(?:нужна поездка|подбери|подберите|хочу поехать|пересобери|(?:прилет|вылет) строго)\b",
+            r"\b(?:нужна поездка|подбери|подберите|хочу поехать|пересобери|только отель|(?:прилет|вылет) строго)\b",
             text,
         ):
             return Understanding(intent="info", group_id=group_id)
         intent = "planning"
     if re.search(r"\b0+ ноч", text):
         return clarify("Укажите положительное число ночей.")
-    if re.search(r"\b(?:прилет|вылет|прибытие)\w* [^.!?]{0,30}\d{1,2}:\d{2}", text):
+    early = re.search(r"\bбез (?:раннего )?вылет\w* до 0?7:00\b", text)
+    if re.search(r"\b(?:прилет|вылет|прибытие)\w* [^.!?]{0,30}\d{1,2}:\d{2}", text) and not (
+        early and text.count(":") == 1
+    ):
         return clarify(
             "Точное время задать нельзя. Подойдёт ограничение без раннего вылета или без ночного прилёта?"
         )
+    if early and intent == "clarification" and not extracted.questions:
+        intent = "planning"
     if not group_id or intent == "clarification":
         return Understanding(
             intent="clarification", group_id=group_id, questions=extracted.questions
@@ -205,6 +284,35 @@ def validate_extraction(
 
     # Keep explicit updates (including false), never copy defaults into session state.
     patch = extracted.constraints.model_dump(exclude_unset=True, exclude_none=True)
+    if context:
+        # A model may echo stored fields. Reapplying old dates can change duration
+        # and a copied absolute budget would suppress a new relative adjustment.
+        prior = context.get("current_constraints", {})
+        for field in list(patch):
+            if field in prior and str(patch[field]) == str(prior[field]):
+                if field == "budget_rub" and (
+                    extracted.budget_delta_rub is not None or not _money_evidence(text)
+                ):
+                    patch.pop(field)
+                elif field == "destination" and not any(
+                    re.search(rf"\b(?:{p}|{k.lower()})\b", text) for k, p in DESTINATIONS.items()
+                ):
+                    patch.pop(field)
+                elif field in {"start_date", "end_date"} and not (start or end):
+                    patch.pop(field)
+                elif field == "nights" and not re.search(r"\bноч(?:ь|и|ей)\b", text):
+                    patch.pop(field)
+    problem = _supplement(text, patch)
+    if problem:
+        return clarify(problem)
+    if early:
+        patch.setdefault("avoid_early_departure", True)
+    if (
+        "nights" in patch
+        and re.search(r"\bночн", text)
+        and not re.search(r"\bноч(?:ь|и|ей)\b", text)
+    ):
+        patch.pop("nights")
     if size:
         patch["group_size"] = size
     elif not re.search(
@@ -223,10 +331,13 @@ def validate_extraction(
         if not re.search(r"\bноч", text):
             patch.pop("nights", None)
     for field, topic in _TOPICS.items():
-        # A spurious false must not clear an unrelated constraint from an earlier turn.
-        if (patch.get(field) is False or field.startswith("package_")) and not re.search(
-            topic, text
-        ):
+        # Do not let a contextual reply introduce or release unrelated requirements.
+        if (
+            context
+            or patch.get(field) is False
+            or field.startswith("package_")
+            or field in {"confirmation_requested", "reject_if_impossible"}
+        ) and not re.search(topic, text):
             patch.pop(field, None)
     result = Understanding(
         intent=intent,
@@ -248,16 +359,12 @@ def validate_extraction(
     if (c.start_date or c.end_date) and not re.search(r"\b\d{4}\b", text):
         return clarify("Уточните даты с указанием года.")
     nights = re.search(r"\b(\d+) ноч(?:ь|и|ей)\b", text)
-    if nights and str(c.nights) != nights[1]:
+    if nights and c.nights is None:
+        c.nights = int(nights[1])
+    elif nights and str(c.nights) != nights[1]:
         result.intent = "clarification"
         result.questions = ["Уточните продолжительность поездки в ночах."]
         return result
-    child = re.search(r"ребен(?:ок|ка) (\d{1,2}) лет", text)
-    if child and re.search(r"добав|присоедин", text) and c.added_child_age != int(child[1]):
-        return clarify("Уточните возраст ребёнка, который присоединится к поездке.")
-    stars = re.search(r"(?:только|не ниже|от) (?:отель )?([1-5]) ?(?:\*|звезд)", text)
-    if stars and (c.min_stars is None or c.min_stars < int(stars[1])):
-        return clarify("Подтвердите требование к категории отеля в звёздах.")
     if "без превышения бюджета" in text:
         c.reject_if_impossible = True
     if "без пакетного тура" in text or "пакетный тур не нужен" in text:

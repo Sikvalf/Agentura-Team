@@ -76,17 +76,29 @@ class InfoResult(MiptModel):
 
 
 class RequestExtraction(MiptModel):
-    intent: Literal["info", "planning", "replanning", "confirmation", "clarification"]
+    intent: Literal[
+        "direct_flight_query", "info", "planning", "replanning", "confirmation", "clarification"
+    ]
     constraints: TripConstraints = Field(default_factory=TripConstraints)
     budget_delta_rub: int | None = None
     questions: list[str] = Field(default_factory=list)
 
 
 class Understanding(RequestExtraction):
+    intent: Literal[
+        "direct_flight_query",
+        "info",
+        "planning",
+        "replanning",
+        "confirmation",
+        "clarification",
+        "cheaper",
+        "keep_offer",
+    ]
     group_id: str | None = None
     provider_unavailable: bool = False
 
 
 class MiptDecision(MiptModel):
-    action: Literal["answer_info", "plan_trip", "request_clarification"]
+    action: Literal["answer_catalog", "answer_info", "plan_trip", "request_clarification"]
     rationale: str
