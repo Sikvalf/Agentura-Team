@@ -3,7 +3,13 @@
 import re
 
 from .mipt_models import RequestExtraction, TripConstraints, Understanding
-from .mipt_understanding import DESTINATIONS, explicit_dates
+from .mipt_understanding import (
+    DESTINATIONS,
+    budget_reply,
+    explicit_dates,
+    explicit_group_size,
+    profile_reply,
+)
 
 # Numeric evidence must be money, not a date, age, duration or hotel category.
 _AMOUNT = re.compile(
@@ -151,7 +157,28 @@ def validate_extraction(
     def clarify(question: str) -> Understanding:
         return Understanding(intent="clarification", group_id=group_id, questions=[question])
 
+    if group_id and profile_reply(text):
+        return Understanding(intent="replanning", group_id=group_id)
+    reply = budget_reply(text)
+    if group_id and reply is not None:
+        return Understanding(
+            intent="replanning", group_id=group_id, constraints={"budget_rub": reply}
+        )
+    try:
+        start, end = explicit_dates(text)
+    except ValueError:
+        return clarify("Укажите корректные даты поездки.")
+    size = explicit_group_size(text)
+    if size == 0:
+        return clarify("Сколько человек едет? Укажите хотя бы одного участника.")
     intent = extracted.intent
+    if (
+        group_id
+        and intent == "clarification"
+        and (start or end or size)
+        and not extracted.questions
+    ):
+        intent = "replanning"
     # A declarative release of a previous restriction is a state update.
     allow_stops = re.fullmatch(r"(?:теперь )?(?:пересадки допустимы|можно с пересадкой)[.!]?", text)
     if allow_stops and group_id:
@@ -178,6 +205,23 @@ def validate_extraction(
 
     # Keep explicit updates (including false), never copy defaults into session state.
     patch = extracted.constraints.model_dump(exclude_unset=True, exclude_none=True)
+    if size:
+        patch["group_size"] = size
+    elif not re.search(
+        r"\b(?:нас|вдвоем|втроем|вчетвером|впятером|человек\w*|турист\w*|участник\w*|путешественник\w*|группа|взросл\w*)\b",
+        text,
+    ):
+        patch.pop("group_size", None)
+    if start or end:
+        for key, value in (("start_date", start), ("end_date", end)):
+            if not value:
+                patch.pop(key, None)
+            elif patch.get(key, value) != value:
+                return clarify("Подтвердите даты поездки.")
+            else:
+                patch[key] = value
+        if not re.search(r"\bноч", text):
+            patch.pop("nights", None)
     for field, topic in _TOPICS.items():
         # A spurious false must not clear an unrelated constraint from an earlier turn.
         if (patch.get(field) is False or field.startswith("package_")) and not re.search(
@@ -201,12 +245,6 @@ def validate_extraction(
         result.questions = [problem]
         return result
 
-    try:
-        start, end = explicit_dates(text)
-    except ValueError:
-        return clarify("Укажите корректные даты поездки.")
-    if (start and c.start_date != start) or (end and c.end_date != end):
-        return clarify("Подтвердите даты поездки.")
     if (c.start_date or c.end_date) and not re.search(r"\b\d{4}\b", text):
         return clarify("Уточните даты с указанием года.")
     nights = re.search(r"\b(\d+) ноч(?:ь|и|ей)\b", text)

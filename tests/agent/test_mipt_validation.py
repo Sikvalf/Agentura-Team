@@ -107,3 +107,33 @@ def test_unresolved_constraints_do_not_reach_planner(text, patch):
 def test_negative_constraint_is_not_forced_back_on(text):
     u = validate(text, intent="replanning", direct_only=False)
     assert u.constraints.model_dump(exclude_unset=True) == {"direct_only": False}
+
+
+@pytest.mark.parametrize("text", ["140к", "140k", "140000", "140 000", "140 тыс."])
+def test_short_budget_reply(text):
+    u = validate(text, intent="clarification")
+    assert u.constraints.budget_rub == 140000
+
+
+def test_preserve_explicit_departure_and_group_size():
+    u = validate(
+        "Стамбул, 10.05.2026 5 человек",
+        destination="IST",
+        start_date="2026-05-10",
+        end_date="2026-07-15",
+        nights=5,
+    )
+    assert u.constraints.model_dump(mode="json", exclude_unset=True) == {
+        "destination": "IST",
+        "start_date": "2026-05-10",
+        "group_size": 5,
+    }
+
+
+def test_invalid_date_and_size():
+    assert validate("31.02.2027").intent == "clarification"
+    assert validate("Нас 0").intent == "clarification"
+    assert (
+        "group_size"
+        not in validate("На 5 ночей", nights=5, group_size=5).constraints.model_fields_set
+    )

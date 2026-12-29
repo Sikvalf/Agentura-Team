@@ -422,3 +422,38 @@ def test_cost_forecast_and_retried_generation(client, monkeypatch, missing_usage
     assert row["known_tokens"] == (100 if missing_usage else 200)
     assert row["known_rub"] == ("0.065000" if missing_usage else "0.130000")
     assert row["final_rub"] == (None if missing_usage else "0.130000")
+
+
+def test_unavailable_trip_and_explicit_recovery(client):
+    sid = create_session(client, "G-0001")["session"]["id"]
+
+    def ask(text):
+        send(client, sid, text)
+        return wait_run(client, sid)["result"]
+
+    assert ask("140к")["budget_rub"] == 140000
+    result = ask("Стамбул, 10.05.2026 5 человек")
+    assert result["issues"] == ["INVENTORY_DATES_UNAVAILABLE", "GROUP_SIZE_UNAVAILABLE"]
+    assert result["end_date"] == "2026-05-15"
+    for fact in ("10.07.2026", "15.07.2026", "участников — 3", "5 чел.", "Даты и состав группы"):
+        assert fact in result["decision_rationale"]
+    assert result["estimated_total_price_rub"] is None
+    assert ask("2026-02-10 — 2026-07-15")["issues"] == result["issues"]
+    assert ask("2026-07-10 — 2026-07-15")["issues"] == ["GROUP_SIZE_UNAVAILABLE"]
+    update = ask("150000")
+    assert update["issues"] == ["GROUP_SIZE_UNAVAILABLE"]
+    assert "150 000 ₽" in update["decision_rationale"]
+    recovered = ask("Даты и состав группы")
+    assert recovered["outcome_type"] == "recommendation"
+    assert recovered["budget_rub"] == 150000
+    assert recovered["start_date"] == "2026-07-10"
+
+
+def test_reversed_dates_do_not_poison_next_turn(client):
+    sid = create_session(client, "G-0001")["session"]["id"]
+    send(client, sid, "2027-02-10 — 2026-07-15")
+    result = wait_run(client, sid)["result"]
+    assert "возвращения" in result["decision_rationale"]
+    assert "бюджет" not in result["decision_rationale"]
+    send(client, sid, "140000")
+    assert wait_run(client, sid)["result"]["outcome_type"] == "recommendation"

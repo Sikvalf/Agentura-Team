@@ -9,6 +9,7 @@ from typing import Any
 from agent.integrations.mipt_sqlite import MiptRepository
 
 from .mipt_models import BudgetCondition, TripConstraints, TripResult
+from .mipt_understanding import PROFILE_REPLY
 
 
 def _before_07(value: str) -> bool:
@@ -54,43 +55,68 @@ class MiptPlanner:
         ) or _contains(profile_text, "визов")
 
         destination = overrides.destination or group["destination"]
-        start_date = overrides.start_date or date.fromisoformat(group["start_date"])
-        end_date = overrides.end_date or date.fromisoformat(group["end_date"])
-        if overrides.nights is not None and overrides.end_date is None:
+        profile_start = date.fromisoformat(group["start_date"])
+        profile_end = date.fromisoformat(group["end_date"])
+        start_date = overrides.start_date or profile_start
+        end_date = overrides.end_date
+        if end_date is None:
+            duration = overrides.nights or (profile_end - profile_start).days
             try:
-                end_date = start_date + timedelta(days=overrides.nights)
-            except (OverflowError, ValueError):
+                end_date = start_date + timedelta(days=duration)
+            except OverflowError:
                 end_date = start_date
         nights = (end_date - start_date).days
         budget = overrides.budget_rub
         if budget is None:
             budget = group["budget_rub"] + (budget_delta_rub or 0)
-        if (
-            nights < 1
-            or budget < 0
-            or (overrides.nights is not None and nights != overrides.nights)
-        ):
+
+        def clarification(message: str, *issues: str, **details) -> TripResult:
             return TripResult(
                 outcome_type="clarification",
                 group_id=group_id,
                 destination=destination,
-                decision_rationale="Нужны корректные даты поездки и неотрицательный бюджет.",
-                issues=["INVALID_DATES_OR_BUDGET"],
+                decision_rationale=message,
+                issues=list(issues),
+                **details,
+            )
+
+        if budget < 0:
+            return clarification("Укажите неотрицательный бюджет.", "INVALID_DATES_OR_BUDGET")
+        profile = (
+            f"Для группы {group_id} в учебном каталоге указаны "
+            f"{profile_start:%d.%m.%Y} — {profile_end:%d.%m.%Y}, "
+            f"участников — {len(members)}."
+        )
+        restore = f"Чтобы пересчитать поездку на этих условиях, напишите «{PROFILE_REPLY}»."
+        if nights < 1:
+            return clarification(
+                f"Дата возвращения должна быть позже даты выезда. {profile} {restore}",
+                "INVALID_DATES_OR_BUDGET",
+            )
+        if overrides.nights is not None and nights != overrides.nights:
+            return clarification(
+                f"Между указанными датами {nights} ноч., а в запросе {overrides.nights}. "
+                f"Уточните даты или число ночей. {profile} {restore}",
+                "INVALID_DATES_OR_BUDGET",
             )
 
         trip_details = {"start_date": start_date, "end_date": end_date, "budget_rub": budget}
-        if (start_date.isoformat(), end_date.isoformat()) != (
-            group["start_date"],
-            group["end_date"],
-        ):
-            return TripResult(
-                outcome_type="clarification",
-                group_id=group_id,
-                destination=destination,
-                decision_rationale="Для этих дат каталог не подтверждает доступность. Уточните даты поездки.",
-                issues=["INVENTORY_DATES_UNAVAILABLE"],
-                **trip_details,
+        issues = []
+        reasons = []
+        if (start_date, end_date) != (profile_start, profile_end):
+            issues.append("INVENTORY_DATES_UNAVAILABLE")
+            reasons.append(
+                f"На {start_date:%d.%m.%Y} — {end_date:%d.%m.%Y} доступность не подтверждена."
             )
+        if overrides.group_size is not None and overrides.group_size != len(ages):
+            issues.append("GROUP_SIZE_UNAVAILABLE")
+            reasons.append(
+                f"Для состава из {overrides.group_size} чел. нет подтверждённого тарифа."
+            )
+        if issues:
+            amount = f"{budget:,}".replace(",", " ")
+            message = " ".join([*reasons, f"Бюджет — {amount} ₽.", profile, restore])
+            return clarification(message, *issues, **trip_details)
 
         direct_only = overrides.direct_only or _contains(group["group_comment"], "только прям")
         min_stars = overrides.min_stars

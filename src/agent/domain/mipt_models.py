@@ -27,6 +27,7 @@ class TripConstraints(MiptModel):
     baggage_required: bool = False
     avoid_early_departure: bool = False
     avoid_night_arrival: bool = False
+    group_size: int | None = Field(default=None, ge=1)
     added_child_age: int | None = Field(default=None, ge=0, le=17)
     package_allowed: bool = False
     package_requested: bool = False

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
 
 from .mipt_models import TripConstraints, Understanding
 
@@ -25,7 +25,9 @@ def _number(value: str) -> int:
 def explicit_dates(normalized: str) -> tuple[date | None, date | None]:
     """Dates that can be checked exactly without guessing the year."""
     start_date = end_date = None
-    dates = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", normalized)
+    dates = re.findall(r"\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})\b", normalized)
+    if len(dates) > 2:
+        raise ValueError("Too many dates")
     date_range = re.search(
         rf"с\s+(\d{{1,2}})\s+по\s+(\d{{1,2}})\s+({'|'.join(MONTHS)})\s+(\d{{4}})",
         normalized,
@@ -35,10 +37,45 @@ def explicit_dates(normalized: str) -> tuple[date | None, date | None]:
         start_date = date(int(year), MONTHS.index(month) + 1, int(start))
         end_date = date(int(year), MONTHS.index(month) + 1, int(end))
     elif dates:
-        start_date = date.fromisoformat(dates[0])
-        if len(dates) > 1:
-            end_date = date.fromisoformat(dates[1])
+        parsed = [
+            datetime.strptime(d, "%d.%m.%Y").date() if "." in d else date.fromisoformat(d)
+            for d in dates
+        ]
+        if len(parsed) == 1 and re.search(
+            r"\b(?:до|по|возвращение|обратно)\s*$", normalized.split(dates[0])[0]
+        ):
+            end_date = parsed[0]
+        else:
+            start_date = parsed[0]
+            if len(parsed) == 2:
+                end_date = parsed[1]
     return start_date, end_date
+
+
+def explicit_group_size(text: str) -> int | None:
+    match = re.search(
+        r"\b(\d{1,4})\s*(?:человек\w*|чел|путешественник\w*|турист\w*|участник\w*)\b"
+        r"|\b(?:нас|группа из)\s+(\d{1,4})\b",
+        text,
+    )
+    return int(match[1] or match[2]) if match else None
+
+
+def budget_reply(text: str) -> int | None:
+    """A standalone reply to a budget prompt, including 140к and 140k."""
+    match = re.fullmatch(
+        r"(\d{1,3}(?: \d{3})+|\d{1,12})\s*(тыс\w*\.?|[кk])?\s*(?:руб\w*\.?|₽)?", text
+    )
+    if match and (match[2] or len(match[1].replace(" ", "")) >= 5):
+        return _number(match[1]) * (1000 if match[2] else 1)
+    return None
+
+
+PROFILE_REPLY = "Даты и состав группы"
+
+
+def profile_reply(text: str) -> bool:
+    return text.strip().rstrip(".!").casefold() == PROFILE_REPLY.casefold()
 
 
 def parse_user_request(user_request: str, group_id: str | None = None) -> Understanding:
@@ -52,6 +89,9 @@ def parse_user_request(user_request: str, group_id: str | None = None) -> Unders
     nights = re.search(r"\b([1-9]\d*)\s+ноч(?:ь|и|ей)\b", normalized)
     if nights:
         constraints.nights = int(nights[1])
+    size = explicit_group_size(normalized)
+    if size:
+        constraints.group_size = size
     invalid_dates = False
     try:
         start, end = explicit_dates(normalized)
@@ -107,6 +147,9 @@ def parse_user_request(user_request: str, group_id: str | None = None) -> Unders
     ):
         constraints.added_child_age = int(child_match.group(1))
 
+    reply = budget_reply(normalized)
+    if reply is not None:
+        constraints.budget_rub = reply
     budget_delta = None
     delta_match = re.search(
         r"бюджет\w*\s+(?:сократ\w*|уменьш\w*)\s+на\s+([\d\s]+)(тыс\w*)?", normalized
@@ -154,7 +197,7 @@ def parse_user_request(user_request: str, group_id: str | None = None) -> Unders
 
     if is_info and not constraints.confirmation_requested:
         intent = "info"
-    elif group_id is None or invalid_dates:
+    elif group_id is None or invalid_dates or size == 0:
         intent = "clarification"
     elif constraints.confirmation_requested:
         intent = "confirmation"
@@ -164,7 +207,9 @@ def parse_user_request(user_request: str, group_id: str | None = None) -> Unders
         intent = "planning"
 
     questions = []
-    if invalid_dates:
+    if size == 0:
+        questions.append("Сколько человек едет? Укажите хотя бы одного участника.")
+    elif invalid_dates:
         questions.append("Укажите корректные даты поездки.")
     elif intent == "clarification":
         questions.append("Уточните группу или направление, точные даты и состав путешественников.")
