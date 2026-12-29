@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import re
 import ssl
 import time
 import uuid
@@ -12,7 +11,8 @@ from pathlib import Path
 import httpx
 
 from agent.domain.mipt_models import RequestExtraction, Understanding
-from agent.domain.mipt_understanding import DESTINATIONS, parse_user_request
+from agent.domain.mipt_understanding import DESTINATIONS
+from agent.domain.mipt_validation import validate_extraction
 from agent.persistence.run_costs import RunUsage
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,14 @@ PROMPT = f"""
 изменение дат, но точные даты непонятны, верни clarification и вопрос.
 При исправлении «не в X, а в Y» выбирай Y. Не записывай «те же» как город.
 «Сократи бюджет на N» означает budget_delta_rub = -N, «сократи до N» — budget_rub = N.
-Вопрос об условиях отмены — info, он не меняет параметры поездки.
+Справочный вопрос об условиях отмены — info. Просьба подобрать поездку с ограничениями
+или риском, даже в форме вопроса — planning. Для запроса «что предложишь?» с конкретной
+поездкой укажи направление и planning.
+Если пользователь явно снимает требование (например «багаж больше не нужен»),
+передай false. Если требование не упомянуто, пропусти поле. Не добавляй package_allowed без указания.
+Числительные прописью переводи в рубли. При исправлении суммы бери последнее исправление.
+Для нуля ночей или точного ограничения по времени, которое схема не может выразить,
+верни clarification с вопросом о конкретном ограничении.
 Обычный подбор поездки, например «подбери отель с завтраком», — planning.
 Состав из профиля задаёт сервер. Не предполагай ограничения, которых пользователь не называл.
 «Можно пакетный тур» — package_allowed. Просьба именно оформить тур — ещё и
@@ -53,22 +60,9 @@ package_requested. Запрос совершить или подтвердить
 «Бюджет сократился на 20000» → {{"intent": "replanning", "constraints": {{}}, "budget_delta_rub": -20000}}
 """
 
-CHANGE_MARKERS = re.compile(r"сократ|уменьш|увелич|прибав|добав|подним|скин|накин|плюс|минус")
-
 
 class ExtractionUnavailable(Exception):
     """The provider did not return a usable extraction."""
-
-
-def _amounts_in_text(text: str) -> set[int]:
-    """Every amount a user could mean, so model-invented budgets can be rejected."""
-    amounts = set()
-    for match in re.finditer(r"(\d[\d\s]*\d|\d)\s*(тыс\w*)?", text.casefold()):
-        raw = int(re.sub(r"\D", "", match[1]))
-        amounts.add(raw)
-        if match[2]:
-            amounts.add(raw * 1000)
-    return amounts
 
 
 class GigaChatExtractor:
@@ -179,88 +173,4 @@ class GigaChatExtractor:
                     await asyncio.sleep(0.8 * (attempt + 1))
         self._retry_after = 0.0
 
-        # A question about a policy must never update the trip, even if it mentions a constraint.
-        if extracted.intent == "info":
-            return Understanding(intent="info", group_id=group_id)
-
-        baseline = parse_user_request(text, group_id)
-        patch = baseline.constraints.model_dump(exclude_unset=True)
-        model = extracted.constraints.model_dump(exclude_unset=True)
-        for key, value in model.items():
-            if key in {"budget_rub", "reject_if_impossible"} or value is None or value is False:
-                continue
-            # Dates and party composition are factual inputs, not model estimates.
-            if key in {"start_date", "end_date", "nights", "added_child_age"} and key in patch:
-                continue
-            # Explicit prohibitions and minimum class remain hard bounds.
-            if key == "package_allowed" and patch.get(key) is False:
-                continue
-            if key == "min_stars" and key in patch:
-                value = max(value, patch[key])
-            patch[key] = value
-        if patch.get("package_allowed") is False:
-            patch.pop("package_requested", None)
-
-        result = extracted.model_dump(exclude_unset=True)
-        result["constraints"] = patch
-        amounts = _amounts_in_text(text)
-        delta = extracted.budget_delta_rub
-        budget = model.get("budget_rub")
-        result.pop("budget_delta_rub", None)
-        if baseline.budget_delta_rub is not None:
-            result["budget_delta_rub"] = baseline.budget_delta_rub
-            patch.pop("budget_rub", None)
-        elif (
-            delta
-            and abs(delta) in amounts
-            and CHANGE_MARKERS.search(text.casefold())
-            and (
-                "budget_rub" not in patch
-                or (
-                    patch["budget_rub"] == abs(delta)
-                    and re.search(r"\bна\s+\d", text.casefold())
-                    and not re.search(r"\b(?:до|максимум|бюджет)\s*\d", text.casefold())
-                )
-            )
-        ):
-            result["budget_delta_rub"] = delta
-            patch.pop("budget_rub", None)
-        elif budget and budget in amounts:
-            patch["budget_rub"] = min(budget, patch.get("budget_rub", budget))
-        elif delta and abs(delta) in amounts:
-            patch.setdefault("budget_rub", abs(delta))
-        destination = patch.get("destination")
-        if destination and destination not in DESTINATIONS:
-            code = next(
-                (
-                    known
-                    for known, name in DESTINATIONS.items()
-                    if re.fullmatch(name, destination.casefold().replace("ё", "е"))
-                ),
-                None,
-            )
-            if code:
-                patch["destination"] = code
-            else:
-                patch.pop("destination")
-                result["intent"] = "clarification"
-                questions = list(result.get("questions") or [])
-                place = "" if destination.isupper() else f"«{destination}» "
-                questions.append(
-                    f"Направление {place}пока недоступно. Могу подобрать поездку "
-                    "в Стамбул, Дубай, Бангкок, Анталью, Барселону или на Пхукет."
-                )
-                result["questions"] = questions
-        if (
-            baseline.constraints.destination
-            and patch.get("destination") in DESTINATIONS
-            and patch["destination"] != baseline.constraints.destination
-        ):
-            code = patch["destination"]
-            if not re.search(rf"\b(?:{DESTINATIONS[code]}|{code})\b", text, re.IGNORECASE):
-                patch["destination"] = baseline.constraints.destination
-        if result["intent"] == "confirmation":
-            patch["confirmation_requested"] = True
-        if not group_id and result["intent"] != "info":
-            result["intent"] = "clarification"
-        return Understanding.model_validate({**result, "group_id": group_id})
+        return validate_extraction(text, group_id, extracted)

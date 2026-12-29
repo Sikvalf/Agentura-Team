@@ -1,0 +1,235 @@
+"""Validate fields of a single LLM extraction before applying a dialogue update."""
+
+import re
+
+from .mipt_models import RequestExtraction, TripConstraints, Understanding
+from .mipt_understanding import DESTINATIONS, explicit_dates
+
+# Numeric evidence must be money, not a date, age, duration or hotel category.
+_AMOUNT = re.compile(
+    r"(?<![\w:./-])(\d{1,3}(?: \d{3})+|\d+)(?!\d|[.,:/-]\d)\s*(тыс\w*|руб\w*|₽|к\b)?"
+)
+_LIMIT = re.compile(r"(?:бюджет\w*|до|максимум|улож\w+ в|в пределах|не дороже|не более|за)\s*$")
+_CHANGE = re.compile(
+    r"\b(сократ|уменьш|скин|минус|увелич|прибав|добав|подним|накин|плюс)\w*(?: бюджет\w*)?(?: на)?\s*$"
+)
+_NUMBERS = {
+    word: start + index * step
+    for start, step, words in [
+        (
+            1,
+            1,
+            "один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать",
+        ),
+        (20, 10, "двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто"),
+        (100, 100, "сто двести триста четыреста пятьсот шестьсот семьсот восемьсот девятьсот"),
+    ]
+    for index, word in enumerate(words.split())
+}
+_NUMBERS.update(одна=1, две=2)
+
+
+def _money_evidence(text: str) -> list[tuple[int, str]]:
+    evidence = []
+    for m in _AMOUNT.finditer(text):
+        prefix = text[: m.start()]
+        if len(m[1]) > 20:
+            continue
+        if not m[2]:
+            if re.match(r"(?:ноч|дн|лет|год|звезд|час|\*|%)", text[m.end() :]):
+                continue
+            if len(m[1]) < 4 and not re.search(r"бюджет", prefix):
+                continue
+            if not (_LIMIT.search(prefix) or _CHANGE.search(prefix)):
+                continue
+        scale = 1000 if m[2] and m[2].startswith(("тыс", "к")) else 1
+        evidence.append((int(m[1].replace(" ", "")) * scale, prefix))
+    # Verify a spoken number immediately before a monetary unit.
+    for unit in re.finditer(r"\b(тыс\w*|руб\w*)", text):
+        prefix = text[: unit.start()].rstrip()
+        parts = []
+        for word in reversed(prefix.split()[-3:]):
+            if word not in _NUMBERS:
+                break
+            parts.append(_NUMBERS[word])
+            prefix = prefix[: -len(word)].rstrip()
+        if parts and parts == sorted(set(parts)):
+            evidence.append((sum(parts) * (1000 if unit[1].startswith("тыс") else 1), prefix))
+    return sorted(evidence, key=lambda item: len(item[1]))
+
+
+def _validate_money(text: str, result: Understanding) -> str | None:
+    evidence = _money_evidence(text)
+    constraints = result.constraints
+    amount = constraints.budget_rub
+    delta = result.budget_delta_rub
+    if not evidence:
+        if amount is not None or delta is not None or re.search(r"\bбюджет\w* (?:до )?\d", text):
+            return "Какой бюджет поездки в рублях вы хотите установить?"
+        return None
+    if re.search(r"\d[.,]\d+ ?(?:тыс|руб|₽|к\b)|\d+ ?(?:доллар|евро|usd|eur|[$€])", text):
+        return "Укажите бюджет в целых рублях."
+    if len(evidence) > 1 and not re.search(
+        r"хотя нет|точнее|поправка|передумал", evidence[-1][1][len(evidence[-2][1]) :]
+    ):
+        return "Уточните один итоговый лимит поездки в рублях."
+    value, prefix = evidence[-1]
+    change = _CHANGE.search(prefix)
+    if change:
+        sign = -1 if change[1] in {"сократ", "уменьш", "скин", "минус"} else 1
+        if delta != sign * value or amount is not None:
+            return "На сколько рублей изменить бюджет и в какую сторону?"
+    elif len(evidence) > 1 and amount != value:
+        return "Подтвердите исправленную сумму бюджета."
+    elif amount == value or _LIMIT.search(prefix):
+        # A directly stated cap is binding even if the model returned a delta.
+        constraints.budget_rub = value
+        result.budget_delta_rub = None
+    else:
+        return "Уточните итоговый бюджет в рублях."
+    return None
+
+
+# Only enforce unambiguous hard requirements. Do not infer preferences from topic words.
+_MANDATORY = {
+    "direct_only": r"(?<!не )\b(?:только прям|без пересадок|нужен прямой)",
+    "baggage_required": r"багаж обязател|(?<!не )обязательно с багажом",
+    "breakfast_required": r"не предлагай [^.!?]*без завтрака|завтрак обязател",
+    "avoid_early_departure": r"без раннего вылета|ранний вылет не подходит",
+    "avoid_night_arrival": r"без ночного прилета",
+    "free_cancellation_required": r"(?<!не )(?:нужна|требуется) бесплатная отмена|бесплатн\w+ отмен\w+ как обязательн",
+}
+
+_TOPICS = {
+    "direct_only": r"прям|пересад|стыков",
+    "baggage_required": r"багаж|чемодан|кладь",
+    "breakfast_required": r"завтрак|питани",
+    "free_cancellation_required": r"отмен|возврат",
+    "avoid_early_departure": r"ранн|вылет|утр",
+    "avoid_night_arrival": r"ноч|прилет",
+    "package_allowed": r"\bтур(?:а|ы|ом)?\b|пакет",
+    "package_requested": r"\bтур(?:а|ы|ом)?\b|пакет",
+}
+
+
+def _validate_destination(result: Understanding, text: str) -> str | None:
+    named = [
+        code
+        for code, pattern in DESTINATIONS.items()
+        if re.search(rf"\b(?:{pattern}|{code.lower()})\b", text)
+    ]
+    c = result.constraints
+    if not c.destination:
+        return "Подтвердите направление поездки." if named else None
+    dest = c.destination.casefold()
+    code = next(
+        (k for k, p in DESTINATIONS.items() if dest == k.lower() or re.fullmatch(p, dest)), None
+    )
+    if code and re.search(
+        rf"\bне (?:хочу )?(?:(?:в|на) )?(?:{DESTINATIONS[code]}|{code.lower()})\b", text
+    ):
+        return "Какое направление выбрать вместо исключённого?"
+    if code in named:
+        c.destination = code
+        return None
+    if code and len(named) == 1 and not re.search(r"\bне\b", text):
+        c.destination = named[0]
+        return None
+    result.constraints = TripConstraints.model_validate(
+        c.model_dump(exclude_unset=True, exclude={"destination"})
+    )
+    if not code and len(dest) > 2 and not dest.startswith("те же") and dest.rstrip("ая") in text:
+        return f"Направление «{c.destination}» пока недоступно. Уточните направление."
+    return "Уточните направление поездки."
+
+
+def validate_extraction(
+    text: str, group_id: str | None, extracted: RequestExtraction
+) -> Understanding:
+    text = " ".join(text.casefold().replace("ё", "е").split())
+
+    def clarify(question: str) -> Understanding:
+        return Understanding(intent="clarification", group_id=group_id, questions=[question])
+
+    intent = extracted.intent
+    # A declarative release of a previous restriction is a state update.
+    allow_stops = re.fullmatch(r"(?:теперь )?(?:пересадки допустимы|можно с пересадкой)[.!]?", text)
+    if allow_stops and group_id:
+        return Understanding(
+            intent="replanning", group_id=group_id, constraints={"direct_only": False}
+        )
+    if intent == "info":
+        if not re.search(
+            r"\b(?:нужна поездка|подбери|подберите|хочу поехать|пересобери|(?:прилет|вылет) строго)\b",
+            text,
+        ):
+            return Understanding(intent="info", group_id=group_id)
+        intent = "planning"
+    if re.search(r"\b0+ ноч", text):
+        return clarify("Укажите положительное число ночей.")
+    if re.search(r"\b(?:прилет|вылет|прибытие)\w* [^.!?]{0,30}\d{1,2}:\d{2}", text):
+        return clarify(
+            "Точное время задать нельзя. Подойдёт ограничение без раннего вылета или без ночного прилёта?"
+        )
+    if not group_id or intent == "clarification":
+        return Understanding(
+            intent="clarification", group_id=group_id, questions=extracted.questions
+        )
+
+    # Keep explicit updates (including false), never copy defaults into session state.
+    patch = extracted.constraints.model_dump(exclude_unset=True, exclude_none=True)
+    for field, topic in _TOPICS.items():
+        # A spurious false must not clear an unrelated constraint from an earlier turn.
+        if (patch.get(field) is False or field.startswith("package_")) and not re.search(
+            topic, text
+        ):
+            patch.pop(field, None)
+    result = Understanding(
+        intent=intent,
+        group_id=group_id,
+        constraints=patch,
+        budget_delta_rub=extracted.budget_delta_rub,
+    )
+    c = result.constraints
+    problem = _validate_money(text, result)
+    if problem:
+        return clarify(problem)
+
+    problem = _validate_destination(result, text)
+    if problem:
+        result.intent = "clarification"
+        result.questions = [problem]
+        return result
+
+    try:
+        start, end = explicit_dates(text)
+    except ValueError:
+        return clarify("Укажите корректные даты поездки.")
+    if (start and c.start_date != start) or (end and c.end_date != end):
+        return clarify("Подтвердите даты поездки.")
+    if (c.start_date or c.end_date) and not re.search(r"\b\d{4}\b", text):
+        return clarify("Уточните даты с указанием года.")
+    nights = re.search(r"\b(\d+) ноч(?:ь|и|ей)\b", text)
+    if nights and str(c.nights) != nights[1]:
+        result.intent = "clarification"
+        result.questions = ["Уточните продолжительность поездки в ночах."]
+        return result
+    child = re.search(r"ребен(?:ок|ка) (\d{1,2}) лет", text)
+    if child and re.search(r"добав|присоедин", text) and c.added_child_age != int(child[1]):
+        return clarify("Уточните возраст ребёнка, который присоединится к поездке.")
+    stars = re.search(r"(?:только|не ниже|от) (?:отель )?([1-5]) ?(?:\*|звезд)", text)
+    if stars and (c.min_stars is None or c.min_stars < int(stars[1])):
+        return clarify("Подтвердите требование к категории отеля в звёздах.")
+    if "без превышения бюджета" in text:
+        c.reject_if_impossible = True
+    if "без пакетного тура" in text or "пакетный тур не нужен" in text:
+        c.package_allowed = False
+        c.package_requested = False
+    elif intent == "confirmation" and re.search(r"\bоформ\w* (?:пакетный )?тур\b", text):
+        c.package_requested = True
+    if intent == "confirmation":
+        c.confirmation_requested = True
+    for field, phrase in _MANDATORY.items():
+        if re.search(phrase, text) and not getattr(c, field):
+            setattr(c, field, True)
+    return result

@@ -22,6 +22,7 @@ React → nginx → FastAPI → MiptRuntime → LangGraph
 | `application/mipt_service.py` | Единая точка обработки info/clarification/planning |
 | `domain/mipt_models.py` | Constraints, Understanding, Decision, TripResult, InfoResult |
 | `domain/mipt_understanding.py` | Детерминированный baseline parser |
+| `domain/mipt_validation.py` | Проверка ответа GigaChat по тексту до обновления сессии |
 | `domain/mipt_planning.py` | Hard filters, soft ranking, бюджет, туры, escalation |
 | `domain/mipt_rag.py` | Нумерованные правила и extractive ответы с источниками |
 | `integrations/mipt_sqlite.py` | Параметризованный read-only доступ |

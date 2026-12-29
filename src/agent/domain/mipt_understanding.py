@@ -1,7 +1,4 @@
-"""Deterministic baseline parser for the fixed MIPT evaluation scenarios.
-
-The LLM extractor can replace this parser later without changing the planner contract.
-"""
+"""Deterministic fallback and shared travel vocabulary."""
 
 from __future__ import annotations
 
@@ -25,6 +22,25 @@ def _number(value: str) -> int:
     return int(re.sub(r"\D", "", value))
 
 
+def explicit_dates(normalized: str) -> tuple[date | None, date | None]:
+    """Dates that can be checked exactly without guessing the year."""
+    start_date = end_date = None
+    dates = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", normalized)
+    date_range = re.search(
+        rf"с\s+(\d{{1,2}})\s+по\s+(\d{{1,2}})\s+({'|'.join(MONTHS)})\s+(\d{{4}})",
+        normalized,
+    )
+    if date_range:
+        start, end, month, year = date_range.groups()
+        start_date = date(int(year), MONTHS.index(month) + 1, int(start))
+        end_date = date(int(year), MONTHS.index(month) + 1, int(end))
+    elif dates:
+        start_date = date.fromisoformat(dates[0])
+        if len(dates) > 1:
+            end_date = date.fromisoformat(dates[1])
+    return start_date, end_date
+
+
 def parse_user_request(user_request: str, group_id: str | None = None) -> Understanding:
     text = " ".join(user_request.split())
     normalized = text.casefold().replace("ё", "е")
@@ -36,21 +52,13 @@ def parse_user_request(user_request: str, group_id: str | None = None) -> Unders
     nights = re.search(r"\b([1-9]\d*)\s+ноч(?:ь|и|ей)\b", normalized)
     if nights:
         constraints.nights = int(nights[1])
-    dates = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", normalized)
-    date_range = re.search(
-        rf"с\s+(\d{{1,2}})\s+по\s+(\d{{1,2}})\s+({'|'.join(MONTHS)})\s+(\d{{4}})",
-        normalized,
-    )
     invalid_dates = False
     try:
-        if date_range:
-            start, end, month, year = date_range.groups()
-            constraints.start_date = date(int(year), MONTHS.index(month) + 1, int(start))
-            constraints.end_date = date(int(year), MONTHS.index(month) + 1, int(end))
-        elif dates:
-            constraints.start_date = date.fromisoformat(dates[0])
-            if len(dates) > 1:
-                constraints.end_date = date.fromisoformat(dates[1])
+        start, end = explicit_dates(normalized)
+        if start:
+            constraints.start_date = start
+        if end:
+            constraints.end_date = end
     except ValueError:
         invalid_dates = True
 
