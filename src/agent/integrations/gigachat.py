@@ -39,6 +39,9 @@ PROMPT = f"""
 При относительном изменении («бюджет сократился на N») укажи только budget_delta_rub,
 отрицательный для снижения. Не подставляй дату, если не указан год. Если запрошено
 изменение дат, но точные даты непонятны, верни clarification и вопрос.
+При исправлении «не в X, а в Y» выбирай Y. Не записывай «те же» как город.
+«Сократи бюджет на N» означает budget_delta_rub = -N, «сократи до N» — budget_rub = N.
+Вопрос об условиях отмены — info, он не меняет параметры поездки.
 Обычный подбор поездки, например «подбери отель с завтраком», — planning.
 Состав из профиля задаёт сервер. Не предполагай ограничения, которых пользователь не называл.
 «Можно пакетный тур» — package_allowed. Просьба именно оформить тур — ещё и
@@ -176,42 +179,56 @@ class GigaChatExtractor:
                     await asyncio.sleep(0.8 * (attempt + 1))
         self._retry_after = 0.0
 
+        # A question about a policy must never update the trip, even if it mentions a constraint.
+        if extracted.intent == "info":
+            return Understanding(intent="info", group_id=group_id)
+
         baseline = parse_user_request(text, group_id)
-        patch = {
-            key: value
-            for key, value in extracted.constraints.model_dump(exclude_unset=True).items()
-            if key != "reject_if_impossible" and value is not None and value is not False
-        }
-        if patch.get("budget_rub") == 0:
-            # Models sometimes turn «180 тысяч» into 0; zero is never a usable budget.
-            del patch["budget_rub"]
-        # Preserve explicit requirements recognized by the deterministic parser.
-        patch.update(baseline.constraints.model_dump(exclude_unset=True))
+        patch = baseline.constraints.model_dump(exclude_unset=True)
+        model = extracted.constraints.model_dump(exclude_unset=True)
+        for key, value in model.items():
+            if key in {"budget_rub", "reject_if_impossible"} or value is None or value is False:
+                continue
+            # Dates and party composition are factual inputs, not model estimates.
+            if key in {"start_date", "end_date", "nights", "added_child_age"} and key in patch:
+                continue
+            # Explicit prohibitions and minimum class remain hard bounds.
+            if key == "package_allowed" and patch.get(key) is False:
+                continue
+            if key == "min_stars" and key in patch:
+                value = max(value, patch[key])
+            patch[key] = value
         if patch.get("package_allowed") is False:
             patch.pop("package_requested", None)
+
         result = extracted.model_dump(exclude_unset=True)
         result["constraints"] = patch
+        amounts = _amounts_in_text(text)
+        delta = extracted.budget_delta_rub
+        budget = model.get("budget_rub")
+        result.pop("budget_delta_rub", None)
         if baseline.budget_delta_rub is not None:
             result["budget_delta_rub"] = baseline.budget_delta_rub
             patch.pop("budget_rub", None)
-        elif baseline.constraints.budget_rub is not None:
-            result.pop("budget_delta_rub", None)
-        # The model may only restate amounts the user actually wrote.
-        amounts = _amounts_in_text(text)
-        if (
-            "budget_rub" in patch
-            and "budget_rub" not in baseline.constraints.model_fields_set
-            and patch["budget_rub"] not in amounts
+        elif (
+            delta
+            and abs(delta) in amounts
+            and CHANGE_MARKERS.search(text.casefold())
+            and (
+                "budget_rub" not in patch
+                or (
+                    patch["budget_rub"] == abs(delta)
+                    and re.search(r"\bна\s+\d", text.casefold())
+                    and not re.search(r"\b(?:до|максимум|бюджет)\s*\d", text.casefold())
+                )
+            )
         ):
-            del patch["budget_rub"]
-        delta = result.get("budget_delta_rub")
-        if delta is not None and baseline.budget_delta_rub is None:
-            if abs(delta) not in amounts:
-                del result["budget_delta_rub"]
-            elif not CHANGE_MARKERS.search(text.casefold()):
-                # The model read an absolute limit as a change; restore the absolute value.
-                del result["budget_delta_rub"]
-                patch.setdefault("budget_rub", abs(delta))
+            result["budget_delta_rub"] = delta
+            patch.pop("budget_rub", None)
+        elif budget and budget in amounts:
+            patch["budget_rub"] = min(budget, patch.get("budget_rub", budget))
+        elif delta and abs(delta) in amounts:
+            patch.setdefault("budget_rub", abs(delta))
         destination = patch.get("destination")
         if destination and destination not in DESTINATIONS:
             code = next(
@@ -234,10 +251,14 @@ class GigaChatExtractor:
                     "в Стамбул, Дубай, Бангкок, Анталью, Барселону или на Пхукет."
                 )
                 result["questions"] = questions
-        if baseline.intent in {"confirmation", "info"}:
-            result["intent"] = baseline.intent
-        elif baseline.constraints.model_fields_set and extracted.intent == "info":
-            result["intent"] = baseline.intent
+        if (
+            baseline.constraints.destination
+            and patch.get("destination") in DESTINATIONS
+            and patch["destination"] != baseline.constraints.destination
+        ):
+            code = patch["destination"]
+            if not re.search(rf"\b(?:{DESTINATIONS[code]}|{code})\b", text, re.IGNORECASE):
+                patch["destination"] = baseline.constraints.destination
         if result["intent"] == "confirmation":
             patch["confirmation_requested"] = True
         if not group_id and result["intent"] != "info":

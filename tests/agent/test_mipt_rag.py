@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from agent.domain.mipt_rag import TravelRulesRAG
 from agent.domain.mipt_understanding import parse_user_request
 
@@ -42,3 +44,17 @@ def test_request_without_group_and_details_requests_clarification():
     result = parse_user_request(case["user_request"], case["group_id"])
     assert result.intent == "clarification"
     assert result.questions
+
+
+def test_lexical_fallback(monkeypatch):
+    monkeypatch.setattr("agent.domain.mipt_rag.local_encoder", lambda: None)
+    rag = TravelRulesRAG(DATA_ROOT / "documents")
+    assert "после 23:00" in rag.answer("Что считается ночным прилётом?").answer
+
+
+@pytest.mark.skipif(RAG.encoder is None, reason="Run python scripts/download_e5.py first")
+def test_semantic_refund_and_unrelated_amenity():
+    result = RAG.answer("Вернут ли деньги, если я откажусь от гостиницы?")
+    assert result.sources[0].document == "01_booking_rules.md"
+    assert "возврат" in result.sources[0].text
+    assert not RAG.answer("Есть ли Wi-Fi в отеле?").sources

@@ -150,7 +150,8 @@ class MiptAgentEngine:
         runtime = active_runtime.get()
         decision = MiptDecision.model_validate(state["decision"])
         await runtime.progress(state["session_id"], state["run_id"], decision.rationale)
-        result, constraints = runtime.service.execute(
+        result, constraints = await asyncio.to_thread(
+            runtime.service.execute,
             state["text"],
             Understanding.model_validate(state["understanding"]),
             state.get("trip_constraints"),

@@ -17,6 +17,7 @@ jobs:
       - run: python3 scripts/import_mipt_data.py
       - run: uv run ruff check src/agent tests/agent scripts
       - run: uv run ruff format --check src/agent tests/agent scripts
+      - run: uv run python scripts/download_e5.py
       - run: uv run python -m pytest tests/agent
       - name: Evaluate all MIPT QA cases
         run: PYTHONPATH=src uv run python scripts/run_mipt_qa.py --strict-reference --output /tmp/mipt-qa-report.json
