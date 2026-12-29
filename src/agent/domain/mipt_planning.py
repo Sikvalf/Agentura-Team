@@ -83,7 +83,7 @@ class MiptPlanner:
         if budget < 0:
             return clarification("Укажите неотрицательный бюджет.", "INVALID_DATES_OR_BUDGET")
         profile = (
-            f"Для группы {group_id} в учебном каталоге указаны "
+            f"Для группы {group_id} в каталоге указаны "
             f"{profile_start:%d.%m.%Y} — {profile_end:%d.%m.%Y}, "
             f"участников — {len(members)}."
         )
