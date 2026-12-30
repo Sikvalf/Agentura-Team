@@ -215,10 +215,7 @@ class MiptPlanner:
             valid_hotels.append((soft_score, hotel["price_per_night_rub"], hotel))
         valid_hotels.sort(key=lambda item: (item[0], item[1], item[2]["hotel_id"]))
 
-        alternatives = {
-            "flights": [item[2]["flight_id"] for item in valid_flights[1:3]],
-            "hotels": [item[2]["hotel_id"] for item in valid_hotels[1:3]],
-        }
+        alternatives = {"flights": [], "hotels": []}
         if not valid_flights or not valid_hotels:
             if direct_only and flights and all(flight["stops"] for flight in flights):
                 reason = (
@@ -273,6 +270,12 @@ class MiptPlanner:
         if prefer_cheapest:
             affordable.sort(key=lambda item: item["total"])
         selected = affordable[0] if affordable else combinations[0]
+        # Only list substitutions that fit the budget with the other selected component.
+        for item in affordable[1:]:
+            if item["hotel"] == selected["hotel"] and len(alternatives["flights"]) < 2:
+                alternatives["flights"].append(item["flight"]["flight_id"])
+            if item["flight"] == selected["flight"] and len(alternatives["hotels"]) < 2:
+                alternatives["hotels"].append(item["hotel"]["hotel_id"])
         valid_hotel_ids = {item[2]["hotel_id"] for item in valid_hotels}
         tour_candidates = [
             tour
@@ -387,11 +390,14 @@ class MiptPlanner:
         manual_reasons = []
         if visa_risk:
             manual_reasons.append("визовых ограничений")
-        if child_under_seven and (
-            _contains(selected["hotel"]["notes"], "проверить размещение")
-            or _contains(profile_text, "визов")
-        ):
+        hotel_notes = selected["hotel"]["notes"]
+        child_room_unknown = child_under_seven and (
+            not _contains(hotel_notes, "семейный") or _contains(hotel_notes, "проверить размещение")
+        )
+        if child_room_unknown:
             manual_reasons.append("размещения ребёнка")
+        if overrides.added_child_age is not None:
+            manual_reasons.append("детского тарифа")
         requires_review = bool(manual_reasons)
 
         flight = selected["flight"]
@@ -428,11 +434,14 @@ class MiptPlanner:
             issues.append(
                 "CHILD_PRICE_NOT_AVAILABLE: стоимость пересчитана только по известным тарифам"
             )
+        if child_room_unknown:
+            issues.append("CHILD_ROOM_UNVERIFIED: уточните условия размещения ребёнка в отеле")
         if free_cancellation and tours:
             issues.append("TOUR_CANCELLATION_UNKNOWN: тур не выбран без подтверждённой отмены")
 
         if unverified_tour and not selected_tour:
             issues.append("TOUR_CONSTRAINTS_UNVERIFIED")
+        # A partial quote for an added child is not a confirmed booking.
         if requires_review:
             rationale = (
                 f"Предварительно подходят {flight['flight_id']} и {hotel['hotel_id']}; "
@@ -441,6 +450,10 @@ class MiptPlanner:
                 + "."
             )
             outcome = "escalation"
+            if overrides.added_child_age is not None and not (
+                visa_risk or overrides.confirmation_requested
+            ):
+                outcome = "recommendation"
         elif selected_tour:
             rationale = (
                 f"Пакетный тур {tour_id} включает перелёт, отель {selected_tour['hotel_id']} и трансфер, стоит {total} ₽ "
@@ -449,14 +462,9 @@ class MiptPlanner:
             )
             outcome = "recommendation"
         else:
-            price_label = (
-                "Известная часть стоимости"
-                if overrides.added_child_age is not None
-                else "Стоимость"
-            )
             rationale = (
                 f"Выбраны {flight['flight_id']} и {hotel['hotel_id']}: они проходят обязательные "
-                f"условия и профильные предпочтения. {price_label} — {total} ₽ при бюджете {budget} ₽."
+                f"условия и профильные предпочтения. Стоимость — {total} ₽ при бюджете {budget} ₽."
             )
             outcome = "recommendation"
 

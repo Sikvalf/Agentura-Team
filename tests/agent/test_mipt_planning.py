@@ -100,6 +100,27 @@ def test_added_child_invalidates_couple_tour_and_marks_unknown_price(planner):
     assert result.recommended_tour_id is None
     assert result.recommended_hotel_id == "HT-101"
     assert any(issue.startswith("CHILD_PRICE_NOT_AVAILABLE") for issue in result.issues)
+    assert any(issue.startswith("CHILD_ROOM_UNVERIFIED") for issue in result.issues)
+    assert result.requires_manual_review and result.price_is_partial
+
+
+@pytest.mark.parametrize("age", [3, 10])
+def test_unknown_child_fare_cannot_be_confirmed(planner, age):
+    result = planner.plan(
+        "G-0002", TripConstraints(added_child_age=age, confirmation_requested=True)
+    )
+    assert result.outcome_type == "escalation"
+    assert result.estimated_total_price_rub is None
+    assert "детского тарифа" in result.decision_rationale
+
+
+def test_alternatives_are_affordable_substitutions_not_the_selected_flight(planner):
+    result = planner.plan("G-0002", TripConstraints(budget_rub=195000))
+    assert result.recommended_flight_id == "FL-209"
+    assert result.alternatives == [{"flights": [], "hotels": []}]
+    result = planner.plan("G-0002", prefer_cheapest=True)
+    assert result.recommended_flight_id == "FL-209"
+    assert result.alternatives[0]["flights"] == ["FL-205"]
 
 
 def test_new_cancellation_requirement_rebuilds_hotel_choice(planner):
