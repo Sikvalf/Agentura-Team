@@ -11,8 +11,8 @@ from pathlib import Path
 import httpx
 
 from agent.domain.mipt_dialogue import follow_up, model_input
+from agent.domain.mipt_fields import DESTINATIONS
 from agent.domain.mipt_models import RequestExtraction, Understanding
-from agent.domain.mipt_understanding import DESTINATIONS
 from agent.domain.mipt_validation import validate_extraction
 from agent.persistence.run_costs import RunUsage
 
@@ -166,6 +166,9 @@ class GigaChatExtractor:
         usage: RunUsage | None = None,
     ) -> Understanding:
         context = context or {}
+        reply = follow_up(text, group_id, context)
+        if reply is not None:
+            return reply
         prompt = model_input(text, context)
         if time.monotonic() < self._retry_after:
             # Recent failure: skip the slow timeout and let the caller degrade at once.
@@ -195,7 +198,4 @@ class GigaChatExtractor:
                     await asyncio.sleep(0.8 * (attempt + 1))
         self._retry_after = 0.0
 
-        reply = follow_up(text, group_id, context)
-        if reply is not None:
-            return reply
         return validate_extraction(text, group_id, extracted, context=context)

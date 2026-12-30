@@ -6,10 +6,11 @@ from datetime import date
 from pathlib import Path
 
 from agent.domain.mipt_dialogue import follow_up
+from agent.domain.mipt_fields import profile_reply
 from agent.domain.mipt_models import InfoResult, TripConstraints, TripResult, Understanding
 from agent.domain.mipt_planning import MiptPlanner
 from agent.domain.mipt_rag import TravelRulesRAG
-from agent.domain.mipt_understanding import parse_user_request, profile_reply
+from agent.domain.mipt_understanding import parse_user_request
 from agent.integrations.mipt_sqlite import GroupNotFoundError, MiptRepository
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]

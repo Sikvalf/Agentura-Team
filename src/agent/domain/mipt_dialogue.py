@@ -3,8 +3,8 @@
 import json
 import re
 
+from .mipt_fields import budget_reply
 from .mipt_models import Understanding
-from .mipt_understanding import budget_reply
 
 
 def dialogue_context(snapshot: dict) -> dict:
@@ -89,7 +89,7 @@ def follow_up(text: str, group_id: str | None, context: dict) -> Understanding |
         r"(?:если )?(увеличить|увеличь|сократить|сократи|уменьшить|уменьши|снизить|снизь) на (.+)",
         phrase,
     )
-    if relative and context.get("current_constraints", {}).get("budget_rub") is not None:
+    if relative:
         value = budget_reply(relative[2])
         if value is not None:
             return Understanding(

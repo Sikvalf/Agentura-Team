@@ -11,7 +11,7 @@ from contextlib import closing
 from contextvars import ContextVar
 
 from agent.domain import DomainError
-from agent.domain.mipt_dialogue import dialogue_context, model_input
+from agent.domain.mipt_dialogue import dialogue_context, follow_up, model_input
 from agent.persistence.run_costs import accept_run
 from agent.persistence.store import identifier, timestamp
 
@@ -203,8 +203,10 @@ class MiptRuntime:
         }
 
         context = {}
+        extractor = getattr(self.engine, "extractor", None)
 
         def change(snapshot):
+            nonlocal extractor
             previous = snapshot.get("active_run")
             if previous and previous["status"] in ("queued", "running"):
                 for message in snapshot["messages"]:
@@ -218,6 +220,8 @@ class MiptRuntime:
                 snapshot["result"] = None
                 snapshot.pop("trip_constraints", None)
             context.update(dialogue_context(snapshot))
+            if extractor and follow_up(text, snapshot["group_id"], context) is not None:
+                extractor = None
             snapshot["active_run"] = run
             if not message_id:
                 snapshot["messages"].append(
@@ -233,7 +237,6 @@ class MiptRuntime:
                     snapshot["session"]["title"] = text[:80]
 
         def save_forecast(db):
-            extractor = getattr(self.engine, "extractor", None)
             accept_run(
                 db,
                 run_id,

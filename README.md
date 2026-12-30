@@ -11,7 +11,7 @@
 ```sh
 git clone https://github.com/Sikvalf/Agentura-Team.git
 cd Agentura-Team
-git checkout feature/request-metrics
+git checkout feature/mipt-core
 docker compose up --build
 ```
 
@@ -48,6 +48,8 @@ docker compose exec agent python -m agent.admin ops@example.org
 `usage.total_tokens` всех попыток, включая ответы с непригодным JSON.
 Для потерянного ответа или ответа без статистики панель показывает неизвестный расход
 либо нижнюю границу по известным вызовам. Локальный разбор расходует 0 токенов.
+Короткие команды, которые однозначно распознаны по контексту (например, «А подешевле?»
+после рекомендации), обрабатываются локально даже при настроенном GigaChat.
 Повторный POST с тем же ключом идемпотентности сохраняет первоначальный прогноз.
 
 Рубли для Max — справочный эквивалент по ставке 1 950 ₽ за 3 млн токенов из
@@ -91,7 +93,7 @@ docker compose down
 Docker загружает квантованный [multilingual-e5-small](https://huggingface.co/Xenova/multilingual-e5-small)
 при сборке. Для локального запуска после `uv sync --locked` выполните
 `uv run python scripts/download_e5.py` и перезапустите агент. Скрипт проверяет SHA-256
-и сохраняет около 145 МиБ в `.cache/e5`. Во время работы запросы к модели идут локально на CPU.
+и сохраняет около 129 МиБ в `.cache/e5`. Во время работы запросы к модели идут локально на CPU.
 
 Для каждого правила поиск учитывает косинусное сходство E5 и совпадения префиксов.
 Порог 0,825 подобран на примерах этого корпуса. При двух и более совпадениях поиск
@@ -121,7 +123,7 @@ FastAPI передаёт GigaChat текущую реплику, сохранё�
 
 Для запуска без сетевых запросов к модели задайте `MIPT_UNDERSTANDING_MODE=baseline`.
 Для демонстрации расчёта стоимости выбрана `GigaChat-2-Max`. Кейс МФТИ допускает
-выбор модели через `GIGACHAT_MODEL`. Для локального разбора задайте `MIPT_UNDERSTANDING_MODE=baseline`.
+выбор модели через `GIGACHAT_MODEL`.
 Docker-образ содержит публичный сертификат Минцифры из
 [официальной инструкции GigaChat](https://developers.sber.ru/docs/ru/gigachat/certificates).
 Путь к другому CA-файлу можно задать через `GIGACHAT_CA_BUNDLE_FILE`.

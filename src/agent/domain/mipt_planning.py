@@ -8,8 +8,8 @@ from typing import Any
 
 from agent.integrations.mipt_sqlite import MiptRepository
 
+from .mipt_fields import PROFILE_REPLY
 from .mipt_models import BudgetCondition, TripConstraints, TripResult
-from .mipt_understanding import PROFILE_REPLY
 
 
 def _before_07(value: str) -> bool:

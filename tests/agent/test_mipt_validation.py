@@ -4,6 +4,7 @@ import pytest
 
 from agent.application.mipt_service import MiptTravelService
 from agent.domain.mipt_models import RequestExtraction
+from agent.domain.mipt_understanding import parse_user_request
 from agent.domain.mipt_validation import validate_extraction
 from scripts.import_mipt_data import import_mipt_data
 
@@ -175,9 +176,55 @@ def test_confirmation_is_distinct_from_policy():
     assert u.constraints.confirmation_requested
 
 
-def test_fallback_does_not_treat_whitespace_as_money():
-    from agent.domain.mipt_understanding import parse_user_request
+@pytest.mark.parametrize(
+    "text, patch, delta",
+    [
+        ("Уменьши бюджет на 20 тысяч", {}, -20000),
+        ("Увеличь бюджет на 15к", {}, 15000),
+        ("Бюджет до 150k", {"budget_rub": 150000}, None),
+        ("У нас 180 тысяч рублей", {"budget_rub": 180000}, None),
+        ("Отель не ниже 5*", {"min_stars": 5}, None),
+        ("Добавился ребёнок 3 года", {"added_child_age": 3}, None),
+        ("Теперь нас двое", {"group_size": 2}, None),
+        (
+            "С 10 июля 2027 по 15 июля 2027",
+            {"start_date": "2027-07-10", "end_date": "2027-07-15"},
+            None,
+        ),
+    ],
+)
+def test_explicit_fields_are_shared_by_baseline_and_model(text, patch, delta):
+    for request in (parse_user_request(text, "G-0001"), validate(text)):
+        assert request.intent in {"planning", "replanning"}
+        assert request.constraints.model_dump(mode="json", exclude_unset=True) == patch
+        assert request.budget_delta_rub == delta
 
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "На 0 ночей",
+        "Перенеси на 12.07",
+        "На 10 июля",
+        "Бюджет 150 евро",
+        "Уменьши бюджет на 10%",
+        "Добавился ребёнок",
+        "Только возвратные билеты",
+    ],
+)
+def test_unsupported_changes_do_not_use_profile_defaults(text):
+    assert parse_user_request(text, "G-0001").intent == "clarification"
+    assert validate(text).intent == "clarification"
+
+
+def test_first_request_does_not_accept_invented_trip_fields():
+    u = validate("Бюджет 150000", nights=9, added_child_age=8, direct_only=True)
+    assert u.constraints.model_dump(exclude_unset=True) == {"budget_rub": 150000}
+    assert validate("В июле 2027", start_date="2027-07-01").intent == "clarification"
+    assert parse_user_request("Хочу в Тулу за 150000 рублей", "G-0001").intent == "clarification"
+
+
+def test_fallback_does_not_treat_whitespace_as_money():
     u = parse_user_request("Нужно уложиться в меньшую сумму", "G-0001")
     assert u.constraints.budget_rub is None
     assert u.budget_delta_rub is None

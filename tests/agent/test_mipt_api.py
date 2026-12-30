@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 import httpx
@@ -520,6 +521,47 @@ def test_context_passed_to_gigachat_is_scoped_to_the_group(client, monkeypatch):
     send(client, sid, "Что считается ночным прилётом?", group_id="G-0001")
     assert wait_run(client, sid)["result"]["outcome_type"] == "info"
     assert inputs[2] == "Что считается ночным прилётом?"
+
+
+def test_local_follow_up_skips_gigachat_and_forecast(client, monkeypatch):
+    runtime = client.app.state.runtime
+    extractor = gigachat.GigaChatExtractor("test", "GIGACHAT_API_PERS", "test-model")
+    runtime.engine.extractor = extractor
+
+    async def unexpected_request(*args):
+        pytest.fail("A locally resolved follow-up must not call GigaChat")
+
+    monkeypatch.setattr(extractor, "_request_extraction", unexpected_request)
+    sid = create_session(client, "G-0002")["session"]["id"]
+    run = send(client, sid, "А если увеличить на 20 тысяч?")
+    assert wait_run(client, sid)["result"]["budget_rub"] == 240000
+    with closing(runtime.store.connect()) as db:
+        row = db.execute(
+            "SELECT model, estimated_tokens FROM run_costs WHERE run_id=?", (run["run_id"],)
+        ).fetchone()
+        assert tuple(row) == (None, 0)
+
+
+def test_policy_questions_do_not_change_user_constraints_in_baseline(client):
+    sid = create_session(client, "G-0002")["session"]["id"]
+    runtime = client.app.state.runtime
+    send(client, sid, "Хочу прямой рейс, бюджет 220к")
+    wait_run(client, sid)
+    for question in (
+        "Пересадки допустимы?",
+        "Можно ли бесплатно отменить отель после бронирования?",
+    ):
+        send(client, sid, question)
+        assert wait_run(client, sid)["result"]["outcome_type"] == "info"
+        assert runtime.snapshot(sid)["trip_constraints"] == {
+            "direct_only": True,
+            "budget_rub": 220000,
+        }
+    send(client, sid, "Уменьши бюджет на 25 тысяч")
+    result = wait_run(client, sid)["result"]
+    assert result["budget_rub"] == 195000
+    assert result["recommended_flight_id"] == "FL-205"
+    assert result["budget_condition"] == {"minimum_budget_rub": 202680, "increase_rub": 7680}
 
 
 def test_direct_offer_query_is_read_only_even_when_available(client):
