@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import logging
+from contextlib import closing
 from contextvars import ContextVar
 
 from agent.domain import DomainError
@@ -47,7 +48,7 @@ class MiptRuntime:
         }
 
     def snapshot(self, session_id, owner=None):
-        with self.store.connect() as db:
+        with closing(self.store.connect()) as db:
             result = self.store.read(db, session_id, owner)
         if result is None:
             reject("NOT_FOUND", "Сессия не найдена", 404)
@@ -91,7 +92,7 @@ class MiptRuntime:
             "last_event_id": 0,
         }
         async with self.store.lock:
-            with self.store.connect() as db:
+            with closing(self.store.connect()) as db, db:
                 self.store.create(db, owner, snapshot)
                 self.save_receipt(db, self.public(snapshot), 201)
         return self.public(snapshot)
@@ -100,7 +101,7 @@ class MiptRuntime:
         self, sid, change, run_id=None, events=(), receipt=None, receipt_status=200, on_write=None
     ):
         async with self.store.lock:
-            with self.store.connect() as db:
+            with closing(self.store.connect()) as db, db:
                 snapshot = self.store.read(db, sid)
                 if snapshot is None:
                     reject("NOT_FOUND", "Сессия не найдена", 404)
@@ -126,7 +127,7 @@ class MiptRuntime:
     async def idempotent(self, owner, key, path, body, operation, status=200):
         digest = hashlib.sha256(json.dumps([path, body], sort_keys=True).encode()).hexdigest()
         async with self.request_locks.setdefault(owner, asyncio.Lock()):
-            with self.store.connect() as db:
+            with closing(self.store.connect()) as db:
                 row = db.execute(
                     "SELECT * FROM requests WHERE owner=? AND key=?", (owner, key)
                 ).fetchone()
@@ -140,7 +141,7 @@ class MiptRuntime:
             finally:
                 request_context.reset(token)
             async with self.store.lock:
-                with self.store.connect() as db:
+                with closing(self.store.connect()) as db, db:
                     db.execute(
                         "INSERT OR IGNORE INTO requests VALUES (?,?,?,?,?)",
                         (owner, key, digest, json.dumps(result, ensure_ascii=False), status),
