@@ -3,7 +3,7 @@ import json
 import logging
 import re
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 
 from fastapi import Body, FastAPI, Header, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -200,7 +200,7 @@ def create_app(settings=None, service=None, engine=None):
 
     @app.get("/health")
     async def health():
-        with service.repository.connect() as db:
+        with closing(service.repository.connect()) as db:
             db.execute("SELECT 1").fetchone()
         return {"status": "ok"}
 
@@ -232,7 +232,7 @@ def create_app(settings=None, service=None, engine=None):
 
     @app.get("/api/v1/sessions")
     async def sessions(request: Request, cursor: str | None = None):
-        with store.connect() as db:
+        with closing(store.connect()) as db:
             rows = db.execute(
                 "SELECT snapshot FROM sessions WHERE owner=? ORDER BY updated_at DESC,id DESC",
                 (request.state.owner,),

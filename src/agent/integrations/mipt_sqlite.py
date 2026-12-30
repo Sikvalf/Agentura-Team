@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,7 @@ class MiptRepository:
         return dict(row) if row is not None else None
 
     def get_group(self, group_id: str) -> dict[str, Any]:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             group = self._dict(
                 db.execute("SELECT * FROM travel_groups WHERE group_id = ?", (group_id,)).fetchone()
             )
@@ -47,7 +48,7 @@ class MiptRepository:
 
     def get_members(self, group_id: str) -> list[dict[str, Any]]:
         self.get_group(group_id)
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             members = [
                 dict(row)
                 for row in db.execute(
@@ -85,13 +86,13 @@ class MiptRepository:
         return {"group": self.get_group(group_id), "members": self.get_members(group_id)}
 
     def list_groups(self) -> list[dict[str, Any]]:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             return [
                 dict(row) for row in db.execute("SELECT * FROM travel_groups ORDER BY group_id")
             ]
 
     def list_flights(self, origin_city: str, destination: str) -> list[dict[str, Any]]:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             return [
                 dict(row)
                 for row in db.execute(
@@ -105,7 +106,7 @@ class MiptRepository:
             ]
 
     def list_hotels(self, destination: str) -> list[dict[str, Any]]:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             return [
                 dict(row)
                 for row in db.execute(
@@ -115,7 +116,7 @@ class MiptRepository:
             ]
 
     def list_tours(self, destination: str) -> list[dict[str, Any]]:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             return [
                 dict(row)
                 for row in db.execute(
@@ -125,7 +126,7 @@ class MiptRepository:
             ]
 
     def capabilities(self) -> dict[str, Any]:
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             destinations = [
                 row[0]
                 for row in db.execute(

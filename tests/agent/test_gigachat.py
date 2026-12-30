@@ -171,3 +171,46 @@ async def test_extractor_rejects_invalid_model_payload(monkeypatch):
     with pytest.raises(gigachat.ExtractionUnavailable):
         await extractor.extract("Тест", "G-0001")
     assert len(requests) == sent
+
+
+async def test_model_destination_overrides_negated_regex_match(monkeypatch):
+    extractor = _mock_model(
+        monkeypatch, {"intent": "replanning", "constraints": {"destination": "AYT"}}
+    )
+    result = await extractor.extract("Не хочу в Стамбул, хочу в Анталью", "G-0001")
+    assert result.constraints.destination == "AYT"
+
+
+async def test_info_does_not_change_trip(monkeypatch):
+    extractor = _mock_model(monkeypatch, {"intent": "info", "constraints": {}})
+    result = await extractor.extract(
+        "Можно ли бесплатно отменить отель после бронирования?", "G-0001"
+    )
+    assert result.intent == "info"
+    assert not result.constraints.model_fields_set
+
+
+@pytest.mark.parametrize(
+    "text,amount,delta",
+    [
+        ("Сократи бюджет на 20 тысяч", None, -20000),
+        ("Сократи бюджет до 20000", 20000, None),
+        ("Сократи бюджет до 20000 на 5 ночей", 20000, None),
+        ("Бюджет до 160000, добавь завтрак", 160000, None),
+    ],
+)
+async def test_model_delta_and_absolute_limit(monkeypatch, text, amount, delta):
+    extractor = _mock_model(
+        monkeypatch, {"intent": "replanning", "constraints": {}, "budget_delta_rub": -20000}
+    )
+    result = await extractor.extract(text, "G-0001")
+    assert result.constraints.budget_rub == amount
+    assert result.budget_delta_rub == delta
+
+
+async def test_model_cannot_invent_a_different_supported_city(monkeypatch):
+    extractor = _mock_model(
+        monkeypatch, {"intent": "planning", "constraints": {"destination": "AYT"}}
+    )
+    result = await extractor.extract("Хочу в Стамбул", "G-0001")
+    assert result.constraints.destination == "IST"

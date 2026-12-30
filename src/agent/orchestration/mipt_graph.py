@@ -11,6 +11,7 @@ from typing import Any, TypedDict
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 
+from agent.domain.mipt_dialogue import dialogue_context, follow_up
 from agent.domain.mipt_models import MiptDecision, Understanding
 from agent.domain.mipt_understanding import parse_user_request
 from agent.integrations.gigachat import ExtractionUnavailable, GigaChatExtractor
@@ -29,6 +30,7 @@ class MiptGraphState(TypedDict, total=False):
     text: str
     group_id: str | None
     trip_constraints: dict
+    dialogue_context: dict
     understanding: dict
     decision: dict
     result: dict
@@ -101,6 +103,7 @@ class MiptAgentEngine:
                         "message_id": message_id,
                         "group_id": snapshot.get("group_id"),
                         "trip_constraints": snapshot.get("trip_constraints", {}),
+                        "dialogue_context": dialogue_context(snapshot),
                         "terminal": False,
                     },
                     config=config,
@@ -113,17 +116,18 @@ class MiptAgentEngine:
         runtime = active_runtime.get()
         await runtime.progress(state["session_id"], state["run_id"], "Разбираю запрос")
         text, group_id = state["text"], state.get("group_id")
+        context = state.get("dialogue_context", {})
         if self.extractor is None:
-            result = parse_user_request(text, group_id)
+            result = follow_up(text, group_id, context) or parse_user_request(text, group_id)
         else:
             try:
                 result = await self.extractor.extract(
-                    text, group_id, usage=RunUsage(runtime.store, state["run_id"])
+                    text, group_id, context=context, usage=RunUsage(runtime.store, state["run_id"])
                 )
             except ExtractionUnavailable:
                 # Degrade to the deterministic parser instead of failing the request.
                 logger.warning("GigaChat unavailable, falling back to the baseline parser")
-                result = parse_user_request(text, group_id)
+                result = follow_up(text, group_id, context) or parse_user_request(text, group_id)
                 result.provider_unavailable = True
         return {"understanding": result.model_dump(mode="json", exclude_unset=True)}
 
@@ -131,7 +135,9 @@ class MiptAgentEngine:
         runtime = active_runtime.get()
         await runtime.progress(state["session_id"], state["run_id"], "Проверяю правила и данные")
         understanding = Understanding.model_validate(state["understanding"])
-        if understanding.intent == "info":
+        if understanding.intent in {"direct_flight_query", "keep_offer"}:
+            decision = MiptDecision(action="answer_catalog", rationale="Проверяю текущую поездку")
+        elif understanding.intent == "info":
             decision = MiptDecision(
                 action="answer_info", rationale="Ответ должен опираться на документы правил."
             )
@@ -150,7 +156,8 @@ class MiptAgentEngine:
         runtime = active_runtime.get()
         decision = MiptDecision.model_validate(state["decision"])
         await runtime.progress(state["session_id"], state["run_id"], decision.rationale)
-        result, constraints = runtime.service.execute(
+        result, constraints = await asyncio.to_thread(
+            runtime.service.execute,
             state["text"],
             Understanding.model_validate(state["understanding"]),
             state.get("trip_constraints"),

@@ -5,6 +5,8 @@ WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
+COPY scripts/download_e5.py ./scripts/download_e5.py
+RUN python scripts/download_e5.py
 COPY src/agent ./src/agent
 COPY scripts/import_mipt_data.py ./scripts/import_mipt_data.py
 COPY data/mipt ./data/mipt
@@ -13,6 +15,7 @@ RUN uv sync --frozen --no-dev && .venv/bin/python scripts/import_mipt_data.py
 FROM python:3.12.15-slim-bookworm AS runtime
 WORKDIR /app
 RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home app && mkdir -p /data && chown app:app /data
+COPY --from=builder /app/.cache/e5 /app/.cache/e5
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/src/agent /app/src/agent
 COPY --from=builder /app/data/mipt /app/data/mipt

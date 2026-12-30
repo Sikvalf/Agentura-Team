@@ -7,9 +7,11 @@ import copy
 import hashlib
 import json
 import logging
+from contextlib import closing
 from contextvars import ContextVar
 
 from agent.domain import DomainError
+from agent.domain.mipt_dialogue import dialogue_context, follow_up, model_input
 from agent.persistence.run_costs import accept_run
 from agent.persistence.store import identifier, timestamp
 
@@ -46,7 +48,7 @@ class MiptRuntime:
         }
 
     def snapshot(self, session_id, owner=None):
-        with self.store.connect() as db:
+        with closing(self.store.connect()) as db:
             result = self.store.read(db, session_id, owner)
         if result is None:
             reject("NOT_FOUND", "Сессия не найдена", 404)
@@ -90,7 +92,7 @@ class MiptRuntime:
             "last_event_id": 0,
         }
         async with self.store.lock:
-            with self.store.connect() as db:
+            with closing(self.store.connect()) as db, db:
                 self.store.create(db, owner, snapshot)
                 self.save_receipt(db, self.public(snapshot), 201)
         return self.public(snapshot)
@@ -99,7 +101,7 @@ class MiptRuntime:
         self, sid, change, run_id=None, events=(), receipt=None, receipt_status=200, on_write=None
     ):
         async with self.store.lock:
-            with self.store.connect() as db:
+            with closing(self.store.connect()) as db, db:
                 snapshot = self.store.read(db, sid)
                 if snapshot is None:
                     reject("NOT_FOUND", "Сессия не найдена", 404)
@@ -125,7 +127,7 @@ class MiptRuntime:
     async def idempotent(self, owner, key, path, body, operation, status=200):
         digest = hashlib.sha256(json.dumps([path, body], sort_keys=True).encode()).hexdigest()
         async with self.request_locks.setdefault(owner, asyncio.Lock()):
-            with self.store.connect() as db:
+            with closing(self.store.connect()) as db:
                 row = db.execute(
                     "SELECT * FROM requests WHERE owner=? AND key=?", (owner, key)
                 ).fetchone()
@@ -139,7 +141,7 @@ class MiptRuntime:
             finally:
                 request_context.reset(token)
             async with self.store.lock:
-                with self.store.connect() as db:
+                with closing(self.store.connect()) as db, db:
                     db.execute(
                         "INSERT OR IGNORE INTO requests VALUES (?,?,?,?,?)",
                         (owner, key, digest, json.dumps(result, ensure_ascii=False), status),
@@ -200,7 +202,11 @@ class MiptRuntime:
             "text": text,
         }
 
+        context = {}
+        extractor = getattr(self.engine, "extractor", None)
+
         def change(snapshot):
+            nonlocal extractor
             previous = snapshot.get("active_run")
             if previous and previous["status"] in ("queued", "running"):
                 for message in snapshot["messages"]:
@@ -213,6 +219,9 @@ class MiptRuntime:
                 snapshot["group_id"] = group_id
                 snapshot["result"] = None
                 snapshot.pop("trip_constraints", None)
+            context.update(dialogue_context(snapshot))
+            if extractor and follow_up(text, snapshot["group_id"], context) is not None:
+                extractor = None
             snapshot["active_run"] = run
             if not message_id:
                 snapshot["messages"].append(
@@ -228,14 +237,13 @@ class MiptRuntime:
                     snapshot["session"]["title"] = text[:80]
 
         def save_forecast(db):
-            extractor = getattr(self.engine, "extractor", None)
             accept_run(
                 db,
                 run_id,
                 sid,
                 timestamp(),
                 extractor.model if extractor else None,
-                extractor.estimate_input_tokens(text) if extractor else 0,
+                extractor.estimate_input_tokens(model_input(text, context)) if extractor else 0,
                 extractor.max_output_tokens if extractor else 0,
             )
 

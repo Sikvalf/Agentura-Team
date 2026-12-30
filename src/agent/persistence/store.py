@@ -3,6 +3,7 @@ import copy
 import json
 import sqlite3
 import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,7 +33,7 @@ class Store:
 
     async def start(self):
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -113,7 +114,7 @@ class Store:
         )
 
     def events(self, session_id, after):
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             return [
                 dict(row)
                 for row in db.execute(
@@ -123,7 +124,7 @@ class Store:
             ]
 
     def event_bounds(self, session_id):
-        with self.connect() as db:
+        with closing(self.connect()) as db:
             row = db.execute(
                 "SELECT MIN(id),MAX(id) FROM events WHERE session_id=?", (session_id,)
             ).fetchone()

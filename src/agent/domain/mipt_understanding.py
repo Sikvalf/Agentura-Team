@@ -1,170 +1,83 @@
-"""Deterministic baseline parser for the fixed MIPT evaluation scenarios.
-
-The LLM extractor can replace this parser later without changing the planner contract.
-"""
-
-from __future__ import annotations
+"""Deterministic fallback. Both extractors use the same explicit-field checks."""
 
 import re
-from datetime import date
 
-from .mipt_models import TripConstraints, Understanding
-
-DESTINATIONS = {
-    "IST": r"стамбул\w*",
-    "DXB": r"дуба[йея]\w*",
-    "BKK": r"бангкок\w*",
-    "AYT": r"антал\w*",
-    "BCN": r"барселон\w*",
-    "HKT": r"пхукет\w*",
-}
-MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+from .mipt_fields import DESTINATIONS
+from .mipt_models import RequestExtraction, TripConstraints, Understanding
+from .mipt_validation import validate_extraction
 
 
-def _number(value: str) -> int:
-    return int(re.sub(r"\D", "", value))
+def _policy_question(text: str) -> bool:
+    if re.search(r"\b(?:подбер\w*|пересобери|подтверди|сразу оформ\w*|забронируй)\b", text):
+        return False
+    return bool(
+        re.search(
+            r"что считается|как вы это учитываете|всегда ли пакетный тур|как оформить тур", text
+        )
+        or (
+            re.search(
+                r"\b(?:как(?! обязательн)|какие|когда|можно ли|вернут ли|есть ли|что такое)\b", text
+            )
+            and re.search(r"отмен|возврат|вернут|правил|тариф|багаж|пересад|завтрак|wi-fi", text)
+        )
+        or re.fullmatch(
+            r"(?:пересадки допустимы|можно с пересадкой|бесплатная отмена не нужна)\?", text
+        )
+    )
 
 
 def parse_user_request(user_request: str, group_id: str | None = None) -> Understanding:
-    text = " ".join(user_request.split())
-    normalized = text.casefold().replace("ё", "е")
+    text = " ".join(user_request.casefold().replace("ё", "е").split())
+    if _policy_question(text):
+        return Understanding(intent="info", group_id=group_id)
+    if not group_id:
+        return Understanding(
+            intent="clarification",
+            questions=["Уточните группу или направление, точные даты и состав путешественников."],
+        )
+
     constraints = TripConstraints()
-    for code, name in DESTINATIONS.items():
-        if re.search(rf"\b(?:{name}|{code.lower()})\b", normalized):
-            constraints.destination = code
-            break
-    nights = re.search(r"\b([1-9]\d*)\s+ноч(?:ь|и|ей)\b", normalized)
-    if nights:
-        constraints.nights = int(nights[1])
-    dates = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", normalized)
-    date_range = re.search(
-        rf"с\s+(\d{{1,2}})\s+по\s+(\d{{1,2}})\s+({'|'.join(MONTHS)})\s+(\d{{4}})",
-        normalized,
-    )
-    invalid_dates = False
-    try:
-        if date_range:
-            start, end, month, year = date_range.groups()
-            constraints.start_date = date(int(year), MONTHS.index(month) + 1, int(start))
-            constraints.end_date = date(int(year), MONTHS.index(month) + 1, int(end))
-        elif dates:
-            constraints.start_date = date.fromisoformat(dates[0])
-            if len(dates) > 1:
-                constraints.end_date = date.fromisoformat(dates[1])
-    except ValueError:
-        invalid_dates = True
+    named = [
+        code
+        for code, name in DESTINATIONS.items()
+        if re.search(rf"\b(?:{name}|{code.lower()})\b", text)
+        and not re.search(rf"\bне (?:хочу )?(?:(?:в|на) )?(?:{name}|{code.lower()})\b", text)
+    ]
+    if len(named) == 1:
+        constraints.destination = named[0]
+    elif not named and re.search(
+        r"\b(?:хочу|летим|поездк\w*|перелет|отдых|поехать|улететь) в (?!пределах\b|отпуск\b)[а-яa-z]+",
+        text,
+    ):
+        return Understanding(
+            intent="clarification",
+            group_id=group_id,
+            questions=["Уточните направление из каталога."],
+        )
 
-    if "только прям" in normalized or "без пересадок" in normalized:
-        constraints.direct_only = True
-    if "пересадки допустимы" in normalized or "можно с пересадкой" in normalized:
+    if "пересадки допустимы" in text or "можно с пересадкой" in text:
         constraints.direct_only = False
-    if re.search(r"только\s+(?:отель\s+)?5\s*\*", normalized):
-        constraints.min_stars = 5
-    if "багаж обязат" in normalized or "обязательно с багажом" in normalized:
-        constraints.baggage_required = True
-    if "без раннего вылета" in normalized or "ранний вылет не подходит" in normalized:
-        constraints.avoid_early_departure = True
-    if "без ночного прилета" in normalized:
-        constraints.avoid_night_arrival = True
-    if "не предлагай" in normalized and "без завтрака" in normalized:
-        constraints.breakfast_required = True
-    if "бесплатн" in normalized and "отмен" in normalized and group_id:
-        constraints.free_cancellation_required = True
-    if re.search(r"бесплатн\w+ отмен\w*\s+(?:не нужна|не обязательна)", normalized):
-        constraints.free_cancellation_required = False
-    if "пакетный тур" in normalized or "пакетный вариант" in normalized:
+    if "бесплатн" in text and "отмен" in text:
+        constraints.free_cancellation_required = not bool(
+            re.search(r"бесплатн\w+ отмен\w*\s+(?:больше )?не (?:нужна|обязательна)", text)
+        )
+    if "пакетный тур" in text or "пакетный вариант" in text:
         constraints.package_allowed = True
-    if "без пакетного тура" in normalized or "пакетный тур не нужен" in normalized:
-        constraints.package_allowed = False
-    package_forbidden = (
-        "package_allowed" in constraints.model_fields_set and not constraints.package_allowed
-    )
-    if (
-        not package_forbidden
-        and "тур" in normalized
-        and ("оформ" in normalized or "сразу" in normalized)
-    ):
-        constraints.package_requested = True
-        constraints.package_allowed = True
-    if "без превышения бюджета" in normalized:
-        constraints.reject_if_impossible = True
-    if "подтверди" in normalized or "оформи" in normalized or "оформить" in normalized:
-        constraints.confirmation_requested = True
-
-    child_match = re.search(r"ребен(?:ок|ка)\s+(\d{1,2})\s+лет", normalized)
-    if (
-        child_match
-        and int(child_match[1]) < 18
-        and ("добав" in normalized or "присоедин" in normalized)
-    ):
-        constraints.added_child_age = int(child_match.group(1))
-
-    budget_delta = None
-    delta_match = re.search(
-        r"бюджет\w*\s+(?:сократ\w*|уменьш\w*)\s+на\s+([\d\s]+)(тыс\w*)?", normalized
-    )
-    if delta_match:
-        budget_delta = -_number(delta_match[1]) * (1000 if delta_match[2] else 1)
-    else:
-        absolute_match = re.search(
-            r"(?:бюджет\s+до|бюджет\s+|в\s+пределах|улож\w+(?:\s+бы)?\s+в|максимум\s+)\s*([\d\s]+)(тыс\w*)?",
-            normalized,
-        )
-        if absolute_match:
-            constraints.budget_rub = _number(absolute_match[1]) * (1000 if absolute_match[2] else 1)
-        else:
-            money_match = re.search(
-                r"(?:за|на|в)\s+([\d][\d\s]*?)\s*(тыс\w*|рубл\w*|руб|₽)", normalized
-            )
-            if money_match:
-                amount = _number(money_match[1])
-                constraints.budget_rub = (
-                    amount * 1000 if money_match[2].startswith("тыс") else amount
-                )
-
-    is_info = any(
-        marker in normalized
-        for marker in (
-            "можно ли у вас",
-            "что считается",
-            "всегда ли пакетный тур",
-            "как вы это учитываете",
-        )
-    )
-    is_replanning = any(
-        marker in normalized
-        for marker in (
-            "оставь",
-            "добав",
-            "сократ",
-            "теперь",
-            "пересобери",
-            "тот же",
-            "текущими требованиями",
-        )
-    )
-
-    if is_info and not constraints.confirmation_requested:
-        intent = "info"
-    elif group_id is None or invalid_dates:
-        intent = "clarification"
-    elif constraints.confirmation_requested:
+    if re.search(r"\b(?:подтверди|оформи|оформить|забронируй)\b", text):
         intent = "confirmation"
-    elif is_replanning or budget_delta is not None:
+        if re.search(r"\bтур\b", text):
+            constraints.package_requested = True
+            constraints.package_allowed = True
+    elif re.search(
+        r"\b(?:оставь|добав|сократ|теперь|пересобери|тот же|текущими требованиями)", text
+    ):
         intent = "replanning"
     else:
         intent = "planning"
 
-    questions = []
-    if invalid_dates:
-        questions.append("Укажите корректные даты поездки.")
-    elif intent == "clarification":
-        questions.append("Уточните группу или направление, точные даты и состав путешественников.")
-
-    return Understanding(
-        group_id=group_id,
-        intent=intent,
-        constraints=constraints,
-        budget_delta_rub=budget_delta,
-        questions=questions,
+    result = validate_extraction(
+        text, group_id, RequestExtraction(intent=intent, constraints=constraints)
     )
+    if result.budget_delta_rub is not None and result.intent == "planning":
+        result.intent = "replanning"
+    return result

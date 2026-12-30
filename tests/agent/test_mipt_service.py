@@ -65,3 +65,47 @@ def test_all_twenty_cases_match_the_unchanged_teaching_reference(service):
     assert q003["actual_entities"] == {"flight_id": "FL-412", "hotel_id": "HT-301", "tour_id": None}
     assert "128005" in q003["data_issue"]
     assert "120000" in q003["data_issue"]
+
+
+def test_old_session_with_only_departure_keeps_profile_duration(service):
+    from agent.domain.mipt_understanding import parse_user_request
+
+    result, state = service.execute(
+        "140000",
+        parse_user_request("140000", "G-0001"),
+        {"start_date": "2027-02-10", "budget_rub": 180000},
+    )
+    assert result.end_date.isoformat() == "2027-02-15"
+    assert result.issues == ["INVENTORY_DATES_UNAVAILABLE"]
+    assert state["budget_rub"] == 140000
+    assert "start_date" not in state
+    assert state["_pending"]["start_date"] == "2027-02-10"
+
+
+def test_moving_a_range_preserves_duration(service):
+    from agent.domain.mipt_understanding import parse_user_request
+
+    result, _ = service.execute(
+        "10.02.2027",
+        parse_user_request("10.02.2027", "G-0001"),
+        {"start_date": "2026-08-01", "end_date": "2026-08-08"},
+    )
+    assert result.end_date.isoformat() == "2027-02-17"
+
+
+def test_confirming_profile_preserves_other_requirements(service):
+    from agent.domain.mipt_understanding import parse_user_request
+
+    text = "Даты и состав группы"
+    result, state = service.execute(
+        text,
+        parse_user_request(text, "G-0001"),
+        {"start_date": "2027-02-10", "budget_rub": 140000, "direct_only": True, "group_size": 5},
+    )
+    assert state == {"budget_rub": 140000, "direct_only": True}
+    assert result.recommended_flight_id is None
+
+
+@pytest.mark.parametrize("text", ["10.07.2026 — 15.07.2026, 3 человека", "Нас 3", "группа из 3"])
+def test_profile_party_size_is_allowed(service, text):
+    assert service.handle(text, "G-0001").outcome_type == "recommendation"

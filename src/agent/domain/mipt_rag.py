@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 
+from agent.integrations.e5 import local_encoder
+
 from .mipt_models import InfoResult, RuleMatch
 
+logger = logging.getLogger(__name__)
+# Empirical cutoff for the pinned quantized E5 and this small Russian rule corpus.
+MIN_SIMILARITY = 0.825
 STOP_WORDS = {
     "или",
     "если",
@@ -39,6 +45,12 @@ class TravelRulesRAG:
         if not self.rules:
             raise FileNotFoundError(f"В {self.documents_dir} не найдены правила")
 
+        self.passages = tuple(f"{r.section}. {r.text}" for r in self.rules)
+        self.terms = [_terms(p) for p in self.passages]
+        self.encoder = local_encoder()
+        if self.encoder is None:
+            logger.warning("E5 weights missing, using lexical search only")
+
     def _load_rules(self) -> list[RuleMatch]:
         rules = []
         for path in sorted(self.documents_dir.glob("*.md")):
@@ -62,12 +74,24 @@ class TravelRulesRAG:
 
     def search(self, query: str, limit: int = 4) -> list[RuleMatch]:
         query_terms = _terms(query)
+        if not query.strip():
+            return []
+        similarities = self.encoder.similarities(query, self.passages) if self.encoder else None
         matches = []
-        for rule in self.rules:
-            terms = _terms(f"{rule.section} {rule.text}")
-            score = len(query_terms & terms)
-            if score:
-                matches.append(rule.model_copy(update={"score": score}))
+        for i, rule in enumerate(self.rules):
+            overlap = len(query_terms & self.terms[i])
+            if similarities is None:
+                if not overlap:
+                    continue
+                score = overlap
+            else:
+                similarity = similarities[i]
+                # A single common word such as «отель» is insufficient evidence.
+                if similarity < MIN_SIMILARITY and overlap < 2:
+                    continue
+                # Preserve the integer score contract. One term adds 0.01 cosine units.
+                score = round(1000 * similarity) + 10 * overlap
+            matches.append(rule.model_copy(update={"score": score}))
         matches.sort(key=lambda item: (-item.score, item.document, item.text))
         return matches[:limit]
 
